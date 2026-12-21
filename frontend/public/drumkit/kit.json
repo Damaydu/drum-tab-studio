@@ -1,0 +1,127 @@
+{
+  "name": "MuseScore_General Standard Drum Kit",
+  "license": "MIT (S. Christian Collins / Frank Wen FluidR3 / MuseScore)",
+  "version": 2,
+  "voices": {
+    "kick": {
+      "midi": 36,
+      "source_sample": "Std Kick",
+      "ogg": "kick.ogg",
+      "m4a": "kick.m4a",
+      "duration_ms": 281,
+      "gain": 1.0
+    },
+    "snare_rim": {
+      "midi": 37,
+      "source_sample": "Rim Tap",
+      "ogg": "snare_rim.ogg",
+      "m4a": "snare_rim.m4a",
+      "duration_ms": 350,
+      "gain": 1.0
+    },
+    "snare": {
+      "midi": 38,
+      "source_sample": "Std Snr 1",
+      "ogg": "snare.ogg",
+      "m4a": "snare.m4a",
+      "duration_ms": 420,
+      "gain": 1.0
+    },
+    "hihat": {
+      "midi": 42,
+      "source_sample": "Hi-Hat Closed",
+      "ogg": "hihat.ogg",
+      "m4a": "hihat.m4a",
+      "duration_ms": 250,
+      "gain": 1.0
+    },
+    "floor_tom": {
+      "midi": 43,
+      "source_sample": "Flr Studio",
+      "ogg": "floor_tom.ogg",
+      "m4a": "floor_tom.m4a",
+      "duration_ms": 753,
+      "gain": 1.0
+    },
+    "hihat_pedal": {
+      "midi": 44,
+      "source_sample": "Hi-Hat Foot",
+      "ogg": "hihat_pedal.ogg",
+      "m4a": "hihat_pedal.m4a",
+      "duration_ms": 250,
+      "gain": 1.0
+    },
+    "tom2": {
+      "midi": 45,
+      "source_sample": "Low Studio",
+      "ogg": "tom2.ogg",
+      "m4a": "tom2.m4a",
+      "duration_ms": 900,
+      "gain": 1.0
+    },
+    "hihat_open": {
+      "midi": 46,
+      "source_sample": "Hi-Hat Half-Open",
+      "ogg": "hihat_open.ogg",
+      "m4a": "hihat_open.m4a",
+      "duration_ms": 1250,
+      "gain": 1.0
+    },
+    "tom": {
+      "midi": 47,
+      "source_sample": "Md Studio(L)",
+      "ogg": "tom.ogg",
+      "m4a": "tom.m4a",
+      "duration_ms": 850,
+      "gain": 1.0
+    },
+    "cymbal": {
+      "midi": 49,
+      "source_sample": "Crsh 1",
+      "ogg": "cymbal.ogg",
+      "m4a": "cymbal.m4a",
+      "duration_ms": 2200,
+      "gain": 1.0
+    },
+    "ride": {
+      "midi": 51,
+      "source_sample": "Ride1",
+      "ogg": "ride.ogg",
+      "m4a": "ride.m4a",
+      "duration_ms": 1600,
+      "gain": 1.0
+    },
+    "china": {
+      "midi": 52,
+      "source_sample": "China Crash",
+      "ogg": "china.ogg",
+      "m4a": "china.m4a",
+      "duration_ms": 1800,
+      "gain": 1.0
+    },
+    "ride_bell": {
+      "midi": 53,
+      "source_sample": "BellRide",
+      "ogg": "ride_bell.ogg",
+      "m4a": "ride_bell.m4a",
+      "duration_ms": 1500,
+      "gain": 1.0
+    },
+    "splash": {
+      "midi": 55,
+      "source_sample": "Splash",
+      "ogg": "splash.ogg",
+      "m4a": "splash.m4a",
+      "duration_ms": 1250,
+      "gain": 1.0
+    },
+    "crash2": {
+      "midi": 57,
+      "source_sample": "Crsh 2",
+      "ogg": "crash2.ogg",
+      "m4a": "crash2.m4a",
+      "duration_ms": 2100,
+      "gain": 1.0
+    }
+  }
+}

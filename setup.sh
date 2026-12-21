@@ -44,8 +44,9 @@ fi
 "$PIP" install --upgrade pip
 "$PIP" install -r "$ROOT/backend/requirements.txt"
 
-echo "=== 3. Installing PyTorch + Demucs for neural stem separation ==="
+echo "=== 3. Installing PyTorch + Demucs + Beat This! + ADTOF-pytorch ==="
 OS_NAME="$(uname -s)"
+TORCH_OK=0
 DEMUCS_OK=0
 if {
   if [ "$OS_NAME" = "Darwin" ]; then
@@ -54,6 +55,7 @@ if {
     "$PIP" install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
   fi
 }; then
+  TORCH_OK=1
   if PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 "$PIP" install demucs; then
     DEMUCS_OK=1
   else
@@ -88,13 +90,22 @@ PY
       DEMUCS_OK=1
     fi
   fi
+
+  # Neural beat tracker (Beat This!, pure PyTorch, no madmom required)
+  "$PIP" install beat-this==1.1.0 || echo "Warning: beat-this install failed; librosa beat tracker fallback will be used."
+
+  # Neural drum transcriber (ADTOF-pytorch, bundled Frame_RNN weights)
+  if ! "$PIP" install "adtof-pytorch @ git+https://github.com/xavriley/ADTOF-pytorch.git"; then
+    echo "Retrying adtof-pytorch with --no-deps fallback..."
+    "$PIP" install --no-deps "adtof-pytorch @ git+https://github.com/xavriley/ADTOF-pytorch.git" \
+      || echo "Warning: adtof-pytorch install failed; spectral DSP transcriber fallback will be used."
+  fi
 fi
 
 if [ "$DEMUCS_OK" -eq 1 ] && "$VENV_PY" -c "import torch, demucs.separate" >/dev/null 2>&1; then
   echo "Demucs neural stem separation is ready."
 else
   echo "Warning: Demucs could not be installed in this environment; continuing with frontend build."
-  echo "Fast CPU DSP (HPSS) separation will still work normally."
 fi
 
 echo "=== 4. Installing & building React frontend ==="
@@ -121,7 +132,9 @@ print("Engine availability summary:")
 print(f"  - ffmpeg: {'OK' if shutil.which('ffmpeg') and shutil.which('ffprobe') else 'MISSING'}")
 print(f"  - yt-dlp: {'OK' if check_mod('yt_dlp') or shutil.which('yt-dlp') else 'MISSING'}")
 print(f"  - dsp (librosa/HPSS): {'OK' if check_mod('librosa') else 'MISSING'}")
-print(f"  - demucs (neural): {'OK' if check_mod('torch') and check_mod('demucs.separate') else 'UNAVAILABLE (DSP fallback active)'}")
+print(f"  - demucs (stem separation): {'OK' if check_mod('torch') and check_mod('demucs.separate') else 'UNAVAILABLE (DSP fallback)'}")
+print(f"  - beat-this (beat/downbeat): {'OK' if check_mod('beat_this') else 'UNAVAILABLE (librosa fallback)'}")
+print(f"  - adtof-pytorch (drum ADT): {'OK' if check_mod('adtof_pytorch') else 'UNAVAILABLE (DSP fallback)'}")
 PY
 
 echo ""

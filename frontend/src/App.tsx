@@ -9,14 +9,15 @@ export function App() {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
   const [activeSong, setActiveSong] = useState<Song | null>(null);
+  // Default to the warm light-paper sheet music theme (matching reference screenshot)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    const saved = localStorage.getItem('ds-theme');
-    return saved === 'light' ? 'light' : 'dark';
+    const saved = localStorage.getItem('ds-theme-v2');
+    return saved === 'dark' ? 'dark' : 'light';
   });
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem('ds-theme', theme);
+    localStorage.setItem('ds-theme-v2', theme);
   }, [theme]);
 
   const refreshAll = useCallback(async () => {
@@ -34,7 +35,7 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
-  const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+  const toggleTheme = () => setTheme((t) => (t === 'light' ? 'dark' : 'light'));
 
   if (activeSong) {
     return (

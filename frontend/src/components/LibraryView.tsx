@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   Disc3,
+  Edit2,
   FolderPlus,
   Link2,
   ListMusic,
   Moon,
+  MoreHorizontal,
   Music,
   Play,
   RefreshCw,
@@ -14,9 +16,10 @@ import {
   Sun,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { EngineId, EngineStatus, JobStatus, Playlist, Song } from '../types';
+import type { EngineId, EngineStatus, JobStatus, MergeReport, Playlist, Song } from '../types';
 
 interface Props {
   songs: Song[];
@@ -51,15 +54,40 @@ export function LibraryView({
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<'recent' | 'title' | 'bpm'>('recent');
   const [ytUrl, setYtUrl] = useState('');
-  const [engine, setEngine] = useState<EngineId>('dsp');
+  const [engine, setEngine] = useState<EngineId>('demucs');
   const [beatsPerBar, setBeatsPerBar] = useState<number>(4);
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newPlName, setNewPlName] = useState('');
   const [dragOver, setDragOver] = useState(false);
+
+  // Per-song "⋯" menu & re-transcribe confirmation modal
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [retransTarget, setRetransTarget] = useState<{
+    song: Song;
+    targetEngine: EngineId;
+    reason: 'retrans' | 'upgrade';
+  } | null>(null);
+  const [mergeNotice, setMergeNotice] = useState<MergeReport | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cookiesInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Default to backend's default engine (demucs neural when available)
+  useEffect(() => {
+    if (engineStatus?.default_engine) {
+      setEngine(engineStatus.default_engine);
+    }
+  }, [engineStatus?.default_engine]);
+
+  // Close song "⋯" popover on outside click
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDocClick = () => setOpenMenuId(null);
+    window.addEventListener('click', onDocClick);
+    return () => window.removeEventListener('click', onDocClick);
+  }, [openMenuId]);
 
   // Poll active transcription job
   useEffect(() => {
@@ -70,8 +98,12 @@ export function LibraryView({
         setActiveJob(next);
         if (next.status === 'completed') {
           await onRefresh();
-          const fresh = (await api.listSongs()).items.find((s) => s.song_id === next.song_id);
-          if (fresh) onOpenSong(fresh);
+          if (next.result && (next.result.conflicts?.length || next.result.kept_measures?.length)) {
+            setMergeNotice(next.result);
+          } else {
+            const fresh = (await api.listSongs()).items.find((s) => s.song_id === next.song_id);
+            if (fresh) onOpenSong(fresh);
+          }
         } else if (next.status === 'failed') {
           setError(next.error || '轉譜失敗');
         }
@@ -134,25 +166,38 @@ export function LibraryView({
   };
 
   const handleDeleteSong = async (song: Song) => {
+    setOpenMenuId(null);
     if (!window.confirm(`確定要刪除「${song.title}」？`)) return;
     await api.deleteSong(song.song_id);
     await onRefresh();
   };
 
   const handleRenameSong = async (song: Song) => {
+    setOpenMenuId(null);
     const next = window.prompt('輸入新的歌曲名稱', song.title);
     if (!next || !next.trim() || next.trim() === song.title) return;
     await api.renameSong(song.song_id, next.trim());
     await onRefresh();
   };
 
-  const handleReanalyse = async (song: Song, targetEngine: EngineId) => {
+  const requestReanalyse = (song: Song, targetEngine: EngineId, reason: 'retrans' | 'upgrade') => {
+    setOpenMenuId(null);
+    const hasEdits = (song.edited_measures?.length ?? 0) > 0;
+    if (hasEdits || reason === 'upgrade') {
+      setRetransTarget({ song, targetEngine, reason });
+    } else {
+      void executeReanalyse(song, targetEngine, false);
+    }
+  };
+
+  const executeReanalyse = async (song: Song, targetEngine: EngineId, preserveEdits: boolean) => {
+    setRetransTarget(null);
     setError(null);
     try {
-      const res = await api.reanalyseSong(song.song_id, targetEngine, song.beats_per_bar);
+      const res = await api.reanalyseSong(song.song_id, targetEngine, song.beats_per_bar, preserveEdits);
       setActiveJob(res.job);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '無法重新分析');
+      setError(err instanceof Error ? err.message : '無法重新轉譜');
     }
   };
 
@@ -174,6 +219,8 @@ export function LibraryView({
     });
 
   const demucsReady = engineStatus?.engines.find((e) => e.id === 'demucs')?.available ?? false;
+  const adtofReady = Boolean(engineStatus?.adtof);
+  const btReady = Boolean(engineStatus?.beat_this);
   const cookiesConfigured = Boolean(engineStatus?.cookies_configured);
 
   return (
@@ -181,21 +228,21 @@ export function LibraryView({
       {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
-          <Disc3 className="brand-icon" size={24} />
+          <Disc3 className="brand-icon" size={22} />
           <h1>DrumSync Studio</h1>
-          <span className="env-pill">本機版 · 無限制</span>
+          <span className="env-pill">MuseScore 標準 · 本機版</span>
         </div>
 
         <div className="topbar-right">
-          <div className="engine-badges">
+          <div className="engine-badges" title="本機 AI 轉譜管線就緒狀態">
             <span className={`status-dot ${demucsReady ? 'ok' : 'off'}`} />
-            <span>Demucs {demucsReady ? '就緒' : '未安裝'}</span>
+            <span>Demucs</span>
             <span className="sep">·</span>
-            <span className={`status-dot ${engineStatus?.yt_dlp ? 'ok' : 'off'}`} />
-            <span>yt-dlp</span>
+            <span className={`status-dot ${adtofReady ? 'ok' : 'off'}`} />
+            <span>ADTOF</span>
             <span className="sep">·</span>
-            <span className={`status-dot ${engineStatus?.ffmpeg ? 'ok' : 'off'}`} />
-            <span>FFmpeg</span>
+            <span className={`status-dot ${btReady ? 'ok' : 'off'}`} />
+            <span>Beat This!</span>
           </div>
 
           <input
@@ -211,7 +258,7 @@ export function LibraryView({
           />
           <button
             type="button"
-            className={`btn-chip ${cookiesConfigured ? 'active' : ''}`}
+            className={`top-pill-btn ${cookiesConfigured ? 'active-teal' : ''}`}
             onClick={() => {
               if (cookiesConfigured && window.confirm('要清除目前的 YouTube cookies.txt 嗎？')) {
                 void api.deleteCookies().then(onRefresh);
@@ -221,23 +268,23 @@ export function LibraryView({
             }}
             title="上傳 Netscape 格式 YouTube cookies.txt 以供本機 yt-dlp 使用"
           >
-            {cookiesConfigured ? 'YouTube Cookies 已設定' : '匯入 YT Cookies'}
+            {cookiesConfigured ? 'YT Cookies 已設定' : '匯入 YT Cookies'}
           </button>
 
           <button
             type="button"
-            className="btn-chip"
+            className="top-pill-btn"
             onClick={async () => {
               await api.resetDemo();
               await onRefresh();
             }}
-            title="重建內建 116 BPM 示範曲"
+            title="重建內建 MuseScore 真實鼓組示範曲"
           >
             重置示範曲
           </button>
 
-          <button type="button" className="icon-btn" onClick={onToggleTheme} title="切換深淺色主題">
-            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+          <button type="button" className="ed-icon-btn" onClick={onToggleTheme} title="切換淺色紙本／深色模式">
+            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
           </button>
         </div>
       </header>
@@ -252,7 +299,7 @@ export function LibraryView({
               className={`nav-item ${selectedPlaylist === null ? 'active' : ''}`}
               onClick={() => setSelectedPlaylist(null)}
             >
-              <Music size={16} />
+              <Music size={15} />
               <span>全部歌曲</span>
               <span className="count">{songs.length}</span>
             </button>
@@ -263,7 +310,7 @@ export function LibraryView({
                   className={`nav-item ${selectedPlaylist === pl.id ? 'active' : ''}`}
                   onClick={() => setSelectedPlaylist(pl.id)}
                 >
-                  <ListMusic size={16} />
+                  <ListMusic size={15} />
                   <span>{pl.name}</span>
                   <span className="count">{pl.song_ids.length}</span>
                 </button>
@@ -290,33 +337,22 @@ export function LibraryView({
               value={newPlName}
               onChange={(e) => setNewPlName(e.target.value)}
             />
-            <button type="submit" className="icon-btn" title="建立清單">
-              <FolderPlus size={16} />
+            <button type="submit" className="ed-icon-btn" title="建立清單">
+              <FolderPlus size={15} />
             </button>
           </form>
         </aside>
 
         {/* Main Workspace */}
         <main className="library-main">
-          {/* Ingestion Card: YouTube + Upload + Pluggable Engine Switch */}
+          {/* Ingestion Card */}
           <section className="ingest-panel">
             <div className="ingest-head">
               <div>
                 <h2>新增轉譜與分軌</h2>
-                <p>貼上 YouTube 連結或上傳音檔，自動分離原曲／純鼓／去鼓伴奏並產生 11 鼓件同步譜</p>
+                <p>貼上 YouTube 連結或上傳音檔，使用神經網路分軌並產生 MuseScore 標準 15 聲部同步鼓譜</p>
               </div>
               <div className="engine-selector" role="radiogroup" aria-label="選擇轉譜與分軌引擎">
-                <button
-                  type="button"
-                  className={`engine-opt ${engine === 'dsp' ? 'active' : ''}`}
-                  onClick={() => setEngine('dsp')}
-                >
-                  <Cpu size={15} />
-                  <div>
-                    <strong>快速 CPU DSP</strong>
-                    <span>HPSS 秒速分軌</span>
-                  </div>
-                </button>
                 <button
                   type="button"
                   className={`engine-opt ${engine === 'demucs' ? 'active' : ''}`}
@@ -325,8 +361,19 @@ export function LibraryView({
                 >
                   <Sparkles size={15} />
                   <div>
-                    <strong>Demucs 精準分軌</strong>
-                    <span>htdemucs 神經網路</span>
+                    <strong>神經網路精準轉譜</strong>
+                    <span>Demucs + ADTOF + Beat This!</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className={`engine-opt ${engine === 'dsp' ? 'active' : ''}`}
+                  onClick={() => setEngine('dsp')}
+                >
+                  <Cpu size={15} />
+                  <div>
+                    <strong>快速 CPU 模式</strong>
+                    <span>HPSS 秒速分軌</span>
                   </div>
                 </button>
               </div>
@@ -355,7 +402,11 @@ export function LibraryView({
                   <option value={7}>7/8 拍</option>
                   <option value={12}>12/8 拍</option>
                 </select>
-                <button type="submit" className="btn-primary" disabled={!ytUrl.trim() || Boolean(activeJob && activeJob.status === 'running')}>
+                <button
+                  type="submit"
+                  className="btn-teal-sm"
+                  disabled={!ytUrl.trim() || Boolean(activeJob && activeJob.status === 'running')}
+                >
                   開始轉譜
                 </button>
               </form>
@@ -375,7 +426,7 @@ export function LibraryView({
                 }}
                 onClick={() => fileInputRef.current?.click()}
               >
-                <Upload size={18} />
+                <Upload size={17} />
                 <span>拖曳或點擊上傳音訊／影片（MP3, M4A, WAV, FLAC, OGG, MP4 · ≤ 95 MB）</span>
                 <input
                   ref={fileInputRef}
@@ -447,9 +498,9 @@ export function LibraryView({
               </select>
             </div>
 
-            <div className="song-grid">
+            <div className="song-list">
               {filteredSongs.map((song) => (
-                <article key={song.song_id} className="song-card">
+                <article key={song.song_id} className="song-row-card">
                   <div className="song-card-main" onClick={() => onOpenSong(song)}>
                     <div className="song-thumb">
                       {song.youtube_id ? (
@@ -459,15 +510,36 @@ export function LibraryView({
                         />
                       ) : (
                         <div className="thumb-fallback">
-                          <Disc3 size={28} />
+                          <Disc3 size={24} />
                         </div>
                       )}
                       <span className="play-overlay">
-                        <Play size={18} fill="currentColor" />
+                        <Play size={16} fill="currentColor" />
                       </span>
                     </div>
+
                     <div className="song-info">
-                      <h3>{song.title}</h3>
+                      <div className="song-title-line">
+                        <h3>{song.title}</h3>
+                        {song.has_new_version && (
+                          <button
+                            type="button"
+                            className="new-ver-chip"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              requestReanalyse(song, demucsReady ? 'demucs' : 'dsp', 'upgrade');
+                            }}
+                            title="點擊升級為新版神經網路辨識"
+                          >
+                            <RefreshCw size={11} />
+                            有新版辨識
+                          </button>
+                        )}
+                        {song.demo && <span className="tag accent">示範曲</span>}
+                        {(song.edited_measures?.length ?? 0) > 0 && (
+                          <span className="tag">已編輯 {song.edited_measures?.length} 小節</span>
+                        )}
+                      </div>
                       <div className="song-meta">
                         <span className="mono">{Math.round(song.bpm)} BPM</span>
                         <span>·</span>
@@ -478,56 +550,75 @@ export function LibraryView({
                         <span>{song.measures} 小節</span>
                         <span>·</span>
                         <span className="mono">{formatDuration(song.duration_ms)}</span>
-                      </div>
-                      <div className="song-tags">
-                        <span className="tag">{song.engine}</span>
-                        {song.demo && <span className="tag accent">內建示範曲</span>}
+                        <span>·</span>
+                        <span>{song.engine}</span>
                       </div>
                     </div>
                   </div>
 
-                  <div className="song-card-actions">
-                    {playlists.length > 0 && (
-                      <select
-                        className="mini-select"
-                        defaultValue=""
-                        onChange={(e) => {
-                          const pl = playlists.find((p) => p.id === e.target.value);
-                          if (pl) void toggleSongInPlaylist(pl, song.song_id);
-                          e.target.value = '';
-                        }}
-                      >
-                        <option value="" disabled>
-                          + 清單
-                        </option>
-                        {playlists.map((pl) => (
-                          <option key={pl.id} value={pl.id}>
-                            {pl.song_ids.includes(song.song_id) ? '✓ ' : ''}
-                            {pl.name}
-                          </option>
-                        ))}
-                      </select>
+                  {/* Right "⋯" Overflow Menu (per user spec) */}
+                  <div className="song-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="ed-icon-btn"
+                      onClick={() =>
+                        setOpenMenuId((prev) => (prev === song.song_id ? null : song.song_id))
+                      }
+                      aria-label="更多操作"
+                      title="更多操作（⋯）"
+                    >
+                      <MoreHorizontal size={16} />
+                    </button>
+
+                    {openMenuId === song.song_id && (
+                      <div className="song-dropdown-menu">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            requestReanalyse(song, demucsReady ? 'demucs' : 'dsp', 'retrans')
+                          }
+                        >
+                          <RefreshCw size={13} />
+                          <span>重新轉譜（神經網路）</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => requestReanalyse(song, 'dsp', 'retrans')}
+                        >
+                          <Cpu size={13} />
+                          <span>重新轉譜（快速 DSP）</span>
+                        </button>
+                        <button type="button" onClick={() => void handleRenameSong(song)}>
+                          <Edit2 size={13} />
+                          <span>重新命名</span>
+                        </button>
+                        {playlists.length > 0 && (
+                          <div className="menu-sub">
+                            <span className="menu-sub-title">加入清單</span>
+                            {playlists.map((pl) => (
+                              <button
+                                key={pl.id}
+                                type="button"
+                                onClick={() => {
+                                  void toggleSongInPlaylist(pl, song.song_id);
+                                  setOpenMenuId(null);
+                                }}
+                              >
+                                <span>{pl.song_ids.includes(song.song_id) ? '✓ ' : '+ '}{pl.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="danger"
+                          onClick={() => void handleDeleteSong(song)}
+                        >
+                          <Trash2 size={13} />
+                          <span>刪除歌曲</span>
+                        </button>
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      className="btn-ghost-sm"
-                      onClick={() => void handleReanalyse(song, song.engine === 'demucs' ? 'dsp' : 'demucs')}
-                      title="切換分軌引擎重新分析"
-                    >
-                      <RefreshCw size={13} />
-                      {song.engine === 'demucs' ? '用 DSP 重轉' : '用 Demucs 重轉'}
-                    </button>
-                    <button type="button" className="btn-ghost-sm" onClick={() => void handleRenameSong(song)}>
-                      更名
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost-sm danger"
-                      onClick={() => void handleDeleteSong(song)}
-                      title="刪除歌曲"
-                    >
-                      <Trash2 size={13} />
-                    </button>
                   </div>
                 </article>
               ))}
@@ -535,6 +626,102 @@ export function LibraryView({
           </section>
         </main>
       </div>
+
+      {/* Re-transcribe / Upgrade Confirmation Modal (asks keep vs clear edits) */}
+      {retransTarget && (
+        <div className="modal-backdrop" onClick={() => setRetransTarget(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <h2>
+                {retransTarget.reason === 'upgrade' ? '更新為新版辨識' : '重新轉譜'}
+              </h2>
+              <button type="button" className="ed-icon-btn" onClick={() => setRetransTarget(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <p className="modal-desc">
+              {(retransTarget.song.edited_measures?.length ?? 0) > 0
+                ? `「${retransTarget.song.title}」共有 ${retransTarget.song.edited_measures?.length} 個手動編輯小節。重新轉譜時要保留這些手動修改（自動合併並回報衝突），還是清除原本修改？`
+                : `確定要使用新版辨識重新轉譜「${retransTarget.song.title}」嗎？`}
+            </p>
+            <div className="modal-actions">
+              {(retransTarget.song.edited_measures?.length ?? 0) > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-teal-sm"
+                    onClick={() =>
+                      void executeReanalyse(retransTarget.song, retransTarget.targetEngine, true)
+                    }
+                  >
+                    保留手動編輯的小節
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    onClick={() =>
+                      void executeReanalyse(retransTarget.song, retransTarget.targetEngine, false)
+                    }
+                  >
+                    清除修改、全部重轉
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-teal-sm"
+                  onClick={() =>
+                    void executeReanalyse(retransTarget.song, retransTarget.targetEngine, false)
+                  }
+                >
+                  開始更新轉譜
+                </button>
+              )}
+              <button
+                type="button"
+                className="resume-ghost-btn"
+                onClick={() => setRetransTarget(null)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Merge Report Modal */}
+      {mergeNotice && (
+        <div className="modal-backdrop" onClick={() => setMergeNotice(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <h2>重新轉譜完成</h2>
+              <button type="button" className="ed-icon-btn" onClick={() => setMergeNotice(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            {mergeNotice.kept_measures && mergeNotice.kept_measures.length > 0 && (
+              <p className="modal-desc">
+                已保留手動編輯的小節：第 {mergeNotice.kept_measures.join('、')} 小節。
+              </p>
+            )}
+            {mergeNotice.conflicts && mergeNotice.conflicts.length > 0 && (
+              <div className="conflict-list">
+                <strong>合併衝突提醒：</strong>
+                <ul>
+                  {mergeNotice.conflicts.map((c, idx) => (
+                    <li key={idx}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="btn-teal-sm" onClick={() => setMergeNotice(null)}>
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

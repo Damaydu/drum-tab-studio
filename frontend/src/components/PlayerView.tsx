@@ -1,35 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
+  ChevronLeft,
   Download,
   Edit3,
   FileCode2,
   FileText,
-  Gauge,
   HelpCircle,
+  Maximize2,
+  Minimize2,
   Moon,
-  Music2,
   Pause,
   Play,
-  Printer,
+  RefreshCw,
   Repeat,
+  Repeat1,
   RotateCcw,
+  Settings,
   Sliders,
   Sun,
   Video,
+  VideoOff,
   Volume2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import { DrumSyncAudioEngine } from '../audio/audioEngine';
-import { exportMusicXmlToPdf } from '../notation/pdfExport';
+import { prepareMusicXmlPdfBlob, triggerBlobDownload } from '../notation/pdfExport';
 import { foldMusicXml } from '../notation/repeatFolder';
 import type {
+  ClickMode,
   DrumNote,
   DynamicMark,
   ExportFoldOptions,
+  JobStatus,
   LoopRange,
-  ScoreMixMode,
+  MergeReport,
   Song,
   SwingMode,
   SyncMap,
@@ -51,6 +56,12 @@ interface MeasureSnapshot {
   notes: DrumNote[];
 }
 
+interface ResumeState {
+  measureIndex: number;
+  timeS: number;
+  rate: number;
+}
+
 function fmtTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
@@ -58,12 +69,56 @@ function fmtTime(sec: number): string {
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
-function balanceLabel(b: number): string {
-  if (b === 0) return '原曲';
-  if (b <= -0.98) return '去鼓伴奏';
-  if (b >= 0.98) return '純鼓';
-  if (b < 0) return `鼓 ${Math.round((1 + b) * 100)}%`;
-  return `伴奏 ${Math.round((1 - b) * 100)}%`;
+function balanceStatusText(balance: number, scoreDrums: boolean): string {
+  if (scoreDrums) {
+    if (balance >= 0.96) return '純譜面鼓';
+    if (balance <= -0.96) return '去鼓伴奏';
+    if (balance === 0) return '伴奏＋譜面';
+    return balance < 0
+      ? `譜面 ${Math.round((1 + balance) * 100)}%`
+      : `伴奏 ${Math.round((1 - balance) * 100)}%`;
+  }
+  if (balance === 0) return '原曲';
+  if (balance <= -0.96) return '去鼓伴奏';
+  if (balance >= 0.96) return '純鼓';
+  if (balance < 0) return `鼓 ${Math.round((1 + balance) * 100)}%`;
+  return `伴奏 ${Math.round((1 - balance) * 100)}%`;
+}
+
+/* Crisp SVG icons for Quarter (♩), Eighth (♫), and Eighth Upbeat (𝄾♪) */
+function QuarterNoteIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <ellipse cx="6.2" cy="12" rx="3.1" ry="2.2" transform="rotate(-18 6.2 12)" />
+      <rect x="8.3" y="2.2" width="1.5" height="9.6" rx="0.6" />
+    </svg>
+  );
+}
+
+function EighthPairIcon() {
+  return (
+    <svg width="15" height="14" viewBox="0 0 18 16" fill="currentColor" aria-hidden="true">
+      <ellipse cx="4.4" cy="12.4" rx="2.5" ry="1.8" transform="rotate(-18 4.4 12.4)" />
+      <ellipse cx="12.6" cy="12.4" rx="2.5" ry="1.8" transform="rotate(-18 12.6 12.4)" />
+      <rect x="6.1" y="3" width="1.4" height="9.2" />
+      <rect x="14.3" y="3" width="1.4" height="9.2" />
+      <rect x="6.1" y="2.6" width="9.6" height="2.2" rx="0.5" />
+    </svg>
+  );
+}
+
+function EighthUpbeatIcon() {
+  return (
+    <svg width="16" height="14" viewBox="0 0 18 16" fill="currentColor" aria-hidden="true">
+      {/* Eighth rest on the left */}
+      <circle cx="4.2" cy="5.8" r="1.2" />
+      <path d="M4.8 6.6 L7.0 5.4 L5.0 12.2" stroke="currentColor" strokeWidth="1.35" fill="none" strokeLinecap="round" />
+      {/* Eighth note on the right */}
+      <ellipse cx="11.5" cy="12.2" rx="2.4" ry="1.75" transform="rotate(-18 11.5 12.2)" />
+      <rect x="13.2" y="2.6" width="1.35" height="9.4" />
+      <path d="M14.3 2.8 C16.3 4.0, 16.5 6.4, 15.0 8.0" stroke="currentColor" strokeWidth="1.4" fill="none" strokeLinecap="round" />
+    </svg>
+  );
 }
 
 export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }: Props) {
@@ -77,33 +132,65 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
   });
   const [loadErr, setLoadErr] = useState<string | null>(null);
 
+  // Playback state
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(song.duration_ms / 1000);
   const [rate, setRate] = useState(1.0);
+  const [editingRate, setEditingRate] = useState(false);
+  const [rateDraft, setRateDraft] = useState('100');
+  const [repeatSong, setRepeatSong] = useState(false);
   const [balance, setBalance] = useState(0.0);
-  const [scoreMix, setScoreMix] = useState<ScoreMixMode>('off');
-  const [scoreBalance, setScoreBalance] = useState(0.0);
+  const [scoreDrums, setScoreDrums] = useState(false);
   const [metronome, setMetronome] = useState(false);
+  const [clickMode, setClickMode] = useState<ClickMode>('quarter');
+  const [countIn, setCountIn] = useState(false);
   const [clickVol, setClickVol] = useState(0.55);
-  const [clickSub, setClickSub] = useState<1 | 2>(1);
   const [volume, setVolume] = useState(1.0);
-  const [loop, setLoop] = useState<LoopRange | null>(null);
   const [syncOffsetMs, setSyncOffsetMs] = useState<number>(() => {
     const raw = Number(localStorage.getItem('drumsync_bt_offset_ms') || '0');
     return Number.isFinite(raw) ? Math.max(-300, Math.min(300, raw)) : 0;
   });
 
+  // A-B loop 2-step selection state
+  const [loop, setLoop] = useState<LoopRange | null>(null);
+  const [abMode, setAbMode] = useState<'idle' | 'pick_start' | 'pick_end'>('idle');
+  const [abStartMeasure, setAbStartMeasure] = useState<number | null>(null);
+
+  // Resume practice banner
+  const [resumeBanner, setResumeBanner] = useState<ResumeState | null>(null);
+
+  // UI modes & drawers
   const [editorOpen, setEditorOpen] = useState(false);
   const [selectedMeasure, setSelectedMeasure] = useState<number>(1);
-  const [showVideo, setShowVideo] = useState(Boolean(song.youtube_id));
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [selectedRange, setSelectedRange] = useState<[number, number] | null>(null);
+  const [showVideo, setShowVideo] = useState(false);
+  const [fullscreenScore, setFullscreenScore] = useState(false);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'play' | 'metronome' | 'source'>('play');
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  // Score layout settings
   const [zoom, setZoom] = useState(0.95);
   const [measuresPerLine, setMeasuresPerLine] = useState(4);
   const [bpmInput, setBpmInput] = useState<string>(String(Math.round(song.bpm)));
   const [undoStack, setUndoStack] = useState<MeasureSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<MeasureSnapshot[]>([]);
+
+  // Two-step PDF export state
+  const [pdfState, setPdfState] = useState<'idle' | 'preparing' | 'ready'>('idle');
+  const [pdfBlob, setPdfBlob] = useState<Blob | null>(null);
+
+  // Re-transcribe / meter-change confirmation & progress modal
+  const [retransModal, setRetransModal] = useState<{
+    title: string;
+    message: string;
+    targetMeter?: number;
+    hasEdits: boolean;
+  } | null>(null);
+  const [retransJob, setRetransJob] = useState<JobStatus | null>(null);
+  const [mergeNotice, setMergeNotice] = useState<MergeReport | null>(null);
 
   const [foldOpts, setFoldOpts] = useState<ExportFoldOptions>(() => {
     try {
@@ -120,7 +207,12 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     }
     return { repeats: false, endings: false, simile: false };
   });
-  const [exportBusy, setExportBusy] = useState(false);
+
+  // Invalidate prepared PDF whenever score XML or fold options change
+  useEffect(() => {
+    setPdfState('idle');
+    setPdfBlob(null);
+  }, [musicXml, foldOpts, measuresPerLine]);
 
   // Initialize AudioEngine & load song assets
   useEffect(() => {
@@ -135,13 +227,11 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     const boot = async () => {
       try {
         setLoadErr(null);
-        const [freshSong, sm, xml, dur] = await Promise.all([
+        // Load score metadata & MusicXML immediately so sheet music renders without waiting on audio decode
+        const [freshSong, sm, xml] = await Promise.all([
           api.getSong(song.song_id),
           api.syncMap(song.song_id),
           api.musicXml(song.song_id),
-          engine.loadSong(song.song_id, (label, pct) => {
-            if (!cancelled) setLoading({ label, pct });
-          }),
         ]);
         if (cancelled) return;
         engine.setSyncMap(sm);
@@ -149,8 +239,37 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         setSyncMap(sm);
         setMusicXml(xml);
         setBpmInput(String(Math.round(sm.bpm)));
-        setDuration(dur || sm.duration_ms / 1000);
+        setDuration(sm.duration_ms / 1000);
+
+        const dur = await engine.loadSong(song.song_id, (label, pct) => {
+          if (!cancelled) setLoading({ label, pct });
+        });
+        if (cancelled) return;
+        if (dur) setDuration(dur);
         setLoading(null);
+
+        // Restore last practice position & speed from localStorage
+        try {
+          const raw = localStorage.getItem(`drumsync_resume_${song.song_id}`);
+          if (raw) {
+            const saved = JSON.parse(raw) as ResumeState;
+            if (saved && (saved.measureIndex > 1 || Math.abs((saved.rate || 1) - 1) > 0.01)) {
+              const clampedRate = Math.max(0.25, Math.min(2.0, saved.rate || 1));
+              setRate(clampedRate);
+              engine.setRate(clampedRate);
+              setSelectedMeasure(saved.measureIndex || 1);
+              engine.seek(saved.timeS || 0);
+              setCurrentTime(saved.timeS || 0);
+              setResumeBanner({
+                measureIndex: saved.measureIndex || 1,
+                timeS: saved.timeS || 0,
+                rate: clampedRate,
+              });
+            }
+          }
+        } catch {
+          /* ignore */
+        }
       } catch (e) {
         if (!cancelled) {
           setLoadErr(e instanceof Error ? e.message : '載入失敗');
@@ -182,6 +301,32 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
+  // Persist practice progress (measure + speed)
+  const currentMeasureNumber = useMemo(() => {
+    if (!syncMap) return 1;
+    const ms = currentTime * 1000;
+    const found = syncMap.measures.find((m) => ms >= m.start_ms && ms < m.end_ms);
+    return found?.measure_index ?? selectedMeasure ?? 1;
+  }, [syncMap, currentTime, selectedMeasure]);
+
+  useEffect(() => {
+    if (!syncMap || loading) return;
+    if (currentMeasureNumber <= 1 && Math.abs(rate - 1) < 0.01 && currentTime < 1) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const payload: ResumeState = {
+          measureIndex: currentMeasureNumber,
+          timeS: Math.round(currentTime * 10) / 10,
+          rate,
+        };
+        localStorage.setItem(`drumsync_resume_${song.song_id}`, JSON.stringify(payload));
+      } catch {
+        /* ignore */
+      }
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [song.song_id, syncMap, loading, currentMeasureNumber, currentTime, rate]);
+
   const reloadScore = useCallback(async () => {
     const [freshSong, sm, xml] = await Promise.all([
       api.getSong(song.song_id),
@@ -196,6 +341,30 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     await onSongUpdated();
   }, [song.song_id, onSongUpdated]);
 
+  // Poll re-transcription job triggered from PlayerView ("有新版辨識" or whole-song meter change)
+  useEffect(() => {
+    if (!retransJob || retransJob.status === 'completed' || retransJob.status === 'failed') return;
+    const id = window.setInterval(async () => {
+      try {
+        const next = await api.jobStatus(retransJob.job_id);
+        setRetransJob(next);
+        if (next.status === 'completed') {
+          await reloadScore();
+          if (next.result && (next.result.conflicts?.length || next.result.kept_measures?.length)) {
+            setMergeNotice(next.result);
+          }
+          window.setTimeout(() => setRetransJob(null), 1200);
+        } else if (next.status === 'failed') {
+          window.alert(next.error || '重新轉譜失敗');
+          setRetransJob(null);
+        }
+      } catch {
+        /* retry */
+      }
+    }, 850);
+    return () => window.clearInterval(id);
+  }, [retransJob, reloadScore]);
+
   const togglePlay = useCallback(async () => {
     const eng = engineRef.current;
     if (!eng) return;
@@ -208,12 +377,18 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     }
   }, []);
 
-  const handleCountInPlay = async () => {
-    const eng = engineRef.current;
-    if (!eng) return;
-    if (eng.playing) eng.pause();
-    await eng.playWithCountIn();
-    setPlaying(true);
+  const applyRate = useCallback((nextRate: number) => {
+    const clamped = Math.max(0.25, Math.min(2.0, Math.round(nextRate * 100) / 100));
+    setRate(clamped);
+    engineRef.current?.setRate(clamped);
+  }, []);
+
+  const commitRateInput = () => {
+    const pct = Number(rateDraft);
+    if (Number.isFinite(pct) && pct >= 25 && pct <= 200) {
+      applyRate(pct / 100);
+    }
+    setEditingRate(false);
   };
 
   const setLoopMeasureBounds = useCallback(
@@ -236,12 +411,53 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     [syncMap],
   );
 
+  const clearLoop = useCallback(() => {
+    setLoop(null);
+    setAbMode('idle');
+    setAbStartMeasure(null);
+    engineRef.current?.setLoop(null);
+  }, []);
+
+  const handleToggleAbButton = () => {
+    if (loop || abMode !== 'idle') {
+      clearLoop();
+    } else {
+      setAbMode('pick_start');
+      setAbStartMeasure(null);
+    }
+  };
+
   const handleSelectMeasure = useCallback(
     (mIdx: number, seek: boolean, shiftKey = false) => {
-      if (shiftKey && syncMap) {
+      // 1. A-B loop 2-click selection mode
+      if (abMode === 'pick_start') {
+        setAbStartMeasure(mIdx);
+        setAbMode('pick_end');
+        setSelectedMeasure(mIdx);
+        return;
+      }
+      if (abMode === 'pick_end' && abStartMeasure !== null) {
+        setLoopMeasureBounds(abStartMeasure, mIdx);
+        setAbMode('idle');
+        setAbStartMeasure(null);
+        return;
+      }
+
+      // 2. Editor multi-measure selection (Shift+Click or continuing long-press)
+      if (editorOpen && (shiftKey || (selectedRange && selectedRange[0] === selectedRange[1]))) {
+        const anchor = selectedRange ? selectedRange[0] : selectedMeasure;
+        setSelectedRange([Math.min(anchor, mIdx), Math.max(anchor, mIdx)]);
+        setSelectedMeasure(mIdx);
+        return;
+      }
+
+      if (editorOpen) {
+        setSelectedRange(null);
+      } else if (shiftKey && syncMap) {
         setLoopMeasureBounds(selectedMeasure, mIdx);
         return;
       }
+
       setSelectedMeasure(mIdx);
       if (seek && syncMap) {
         const m = syncMap.measures.find((x) => x.measure_index === mIdx);
@@ -251,12 +467,12 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         }
       }
     },
-    [syncMap, selectedMeasure, setLoopMeasureBounds],
+    [abMode, abStartMeasure, editorOpen, selectedRange, selectedMeasure, syncMap, setLoopMeasureBounds],
   );
 
-  const clearLoop = useCallback(() => {
-    setLoop(null);
-    engineRef.current?.setLoop(null);
+  const handleLongPressMeasure = useCallback((mIdx: number) => {
+    setSelectedMeasure(mIdx);
+    setSelectedRange([mIdx, mIdx]);
   }, []);
 
   // Measure-level Undo / Redo
@@ -315,16 +531,15 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
       const firstMeasure = ops.find((o) => typeof o.measure_index === 'number')?.measure_index as
         | number
         | undefined;
-      if (firstMeasure !== undefined) {
-        pushUndoSnapshot(firstMeasure);
-      }
+      if (firstMeasure !== undefined) pushUndoSnapshot(firstMeasure);
       await api.editNotes(song.song_id, ops);
+      setSelectedRange(null);
       await reloadScore();
     },
     [pushUndoSnapshot, song.song_id, reloadScore],
   );
 
-  // Keyboard shortcuts: Space, ArrowLeft/Right, [, ], -, +, M, E, ?, Ctrl+Z / Ctrl+Shift+Z
+  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -349,6 +564,9 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         setHelpOpen((v) => !v);
       } else if (e.key === 'Escape') {
         setHelpOpen(false);
+        setSettingsOpen(false);
+        setFullscreenScore(false);
+        if (abMode !== 'idle') setAbMode('idle');
       } else if (e.key === 'm' || e.key === 'M') {
         setMetronome((v) => {
           const next = !v;
@@ -359,18 +577,10 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         handleSelectMeasure(Math.max(1, selectedMeasure - 1), true);
       } else if (e.key === 'ArrowRight' && syncMap) {
         handleSelectMeasure(Math.min(syncMap.measures.length, selectedMeasure + 1), true);
-      } else if (e.key === '[') {
-        setLoopMeasureBounds(selectedMeasure, loop?.endMeasure ?? selectedMeasure);
-      } else if (e.key === ']') {
-        setLoopMeasureBounds(loop?.startMeasure ?? selectedMeasure, selectedMeasure);
       } else if (e.key === '-' || e.key === '_') {
-        const next = Math.max(0.5, Math.round((rate - 0.05) * 20) / 20);
-        setRate(next);
-        engineRef.current?.setRate(next);
+        applyRate(rate - 0.05);
       } else if (e.key === '=' || e.key === '+') {
-        const next = Math.min(1.5, Math.round((rate + 0.05) * 20) / 20);
-        setRate(next);
-        engineRef.current?.setRate(next);
+        applyRate(rate + 0.05);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -380,11 +590,11 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     syncMap,
     selectedMeasure,
     handleSelectMeasure,
-    loop,
-    setLoopMeasureBounds,
     rate,
+    applyRate,
     handleUndo,
     handleRedo,
+    abMode,
   ]);
 
   const updateFold = (patch: Partial<ExportFoldOptions>) => {
@@ -409,15 +619,22 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     return foldMusicXml(musicXml, foldOpts);
   }, [musicXml, foldOpts]);
 
-  const handleExportPdf = async () => {
-    setExportBusy(true);
+  // Two-step PDF download per spec: click 1 prepares, click 2 downloads
+  const handlePdfButtonClick = async () => {
+    if (pdfState === 'ready' && pdfBlob) {
+      triggerBlobDownload(pdfBlob, `${songMeta.title}.pdf`);
+      return;
+    }
+    if (pdfState === 'preparing') return;
+    setPdfState('preparing');
     try {
       const xmlToUse = foldedPreview.xml || musicXml;
-      await exportMusicXmlToPdf(xmlToUse, `${songMeta.title}.pdf`);
+      const blob = await prepareMusicXmlPdfBlob(xmlToUse, measuresPerLine);
+      setPdfBlob(blob);
+      setPdfState('ready');
     } catch (e) {
-      window.alert(e instanceof Error ? e.message : 'PDF 匯出失敗');
-    } finally {
-      setExportBusy(false);
+      setPdfState('idle');
+      window.alert(e instanceof Error ? e.message : 'PDF 準備失敗');
     }
   };
 
@@ -454,647 +671,1107 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     }
   };
 
+  const triggerReanalyse = async (preserveEdits: boolean, targetMeter?: number) => {
+    setRetransModal(null);
+    try {
+      if (targetMeter !== undefined) {
+        const res = await api.setMeter(song.song_id, targetMeter, undefined, true, preserveEdits);
+        if (res.reanalysing && res.job) {
+          setRetransJob(res.job);
+        } else {
+          await reloadScore();
+        }
+      } else {
+        const res = await api.reanalyseSong(song.song_id, 'demucs', songMeta.beats_per_bar, preserveEdits);
+        setRetransJob(res.job);
+      }
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : '重新轉譜失敗');
+    }
+  };
+
+  const requestWholeSongMeterChange = (nextBpb: number) => {
+    const hasEdits = (songMeta.edited_measures?.length ?? 0) > 0;
+    setRetransModal({
+      title: `將整首拍號改為 ${nextBpb}/${[6, 7, 12].includes(nextBpb) ? 8 : 4}`,
+      message: hasEdits
+        ? `變更整首拍號後會重新轉譜。這首歌共有 ${songMeta.edited_measures?.length} 個手動編輯小節，要保留原本的修改嗎？`
+        : '變更整首拍號後會重新對齊小節線並重新轉譜。確定要繼續嗎？',
+      targetMeter: nextBpb,
+      hasEdits,
+    });
+  };
+
+  const requestNewVersionUpgrade = () => {
+    const hasEdits = (songMeta.edited_measures?.length ?? 0) > 0;
+    setRetransModal({
+      title: '更新為新版神經網路辨識',
+      message: hasEdits
+        ? `此歌曲已有 ${songMeta.edited_measures?.length} 個手動編輯過的小節。更新為新版辨識時，要保留這些小節的修改還是清除全部修改？`
+        : '將使用最新版神經網路（Demucs + Beat This! + ADTOF-pytorch）重新辨識此歌曲的鼓譜。',
+      hasEdits,
+    });
+  };
+
   const getClock = useCallback(
     () => engineRef.current?.clock() ?? { playing: false, pos: 0, rate: 1, duration: 0 },
     [],
   );
 
+  const effectiveBpm = Math.round((syncMap?.bpm ?? songMeta.bpm) * rate);
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+
   return (
-    <div className="player-layout">
+    <div
+      className={[
+        'player-layout',
+        fullscreenScore ? 'is-fullscreen' : '',
+        showVideo && songMeta.youtube_id ? 'has-video' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
       {/* Print-only Header */}
       <div className="print-only-header">
         <h1>{songMeta.title}</h1>
         <p>
           BPM: {Math.round(syncMap?.bpm ?? songMeta.bpm)} · 拍號:{' '}
           {syncMap?.beats_per_bar ?? songMeta.beats_per_bar}/
-          {[6, 7, 12].includes(syncMap?.beats_per_bar ?? songMeta.beats_per_bar) ? 8 : 4} ·{' '}
-          {syncMap?.measures.length ?? songMeta.measures} 小節
+          {[6, 7, 12].includes(syncMap?.beats_per_bar ?? songMeta.beats_per_bar) ? 8 : 4}
         </p>
       </div>
 
-      {/* Player Header */}
-      <header className="topbar player-topbar no-print">
-        <div className="player-head-left">
-          <button type="button" className="icon-btn" onClick={onBack} title="返回曲庫">
-            <ArrowLeft size={18} />
-          </button>
-          <div>
-            <h1 className="player-title">{songMeta.title}</h1>
-            <div className="player-sub">
-              <span className="mono">{Math.round(syncMap?.bpm ?? songMeta.bpm)} BPM</span>
-              <span>·</span>
-              <span>
-                {syncMap?.beats_per_bar ?? songMeta.beats_per_bar}/
-                {[6, 7, 12].includes(syncMap?.beats_per_bar ?? songMeta.beats_per_bar) ? 8 : 4}
-              </span>
-              <span>·</span>
-              <span>{syncMap?.measures.length ?? songMeta.measures} 小節</span>
-              <span>·</span>
-              <span className="tag">{songMeta.engine}</span>
-            </div>
+      {/* Slim Top Navigation Bar (1:1 Screenshot — Share & Feedback hidden per user choice) */}
+      {!fullscreenScore && (
+        <header className="player-topbar no-print">
+          <div className="player-head-left">
+            <button type="button" className="back-link-btn" onClick={onBack}>
+              <ChevronLeft size={16} />
+              <span>曲庫</span>
+            </button>
+            <h1 className="player-title" title={songMeta.title}>
+              {songMeta.title}
+            </h1>
           </div>
-        </div>
 
-        <div className="player-head-right">
-          {songMeta.youtube_id && (
+          <div className="player-head-right">
+            {songMeta.has_new_version && (
+              <button
+                type="button"
+                className="top-pill-btn new-ver-btn"
+                onClick={requestNewVersionUpgrade}
+              >
+                <RefreshCw size={13} />
+                <span>有新版辨識</span>
+              </button>
+            )}
             <button
               type="button"
-              className={`btn-chip ${showVideo ? 'active' : ''}`}
-              onClick={() => setShowVideo((v) => !v)}
+              className={`top-pill-btn ${editorOpen ? 'active-teal' : ''}`}
+              onClick={() => {
+                setEditorOpen((v) => !v);
+                setSelectedRange(null);
+              }}
+              title="編輯鼓譜 (E)"
             >
-              <Video size={15} />
-              YouTube 影片
+              <Edit3 size={13} />
+              <span>{editorOpen ? '完成' : '編輯'}</span>
             </button>
-          )}
-          <button
-            type="button"
-            className={`btn-chip ${editorOpen ? 'active' : ''}`}
-            onClick={() => setEditorOpen((v) => !v)}
-            title="快速鍵 E"
-          >
-            <Edit3 size={15} />
-            {editorOpen ? '收合編輯' : '編輯鼓譜'}
-          </button>
-          <button
-            type="button"
-            className={`btn-chip ${drawerOpen ? 'active' : ''}`}
-            onClick={() => setDrawerOpen((v) => !v)}
-          >
-            <Sliders size={15} />
-            設定與匯出
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => setHelpOpen(true)}
-            title="使用說明與快捷鍵 (?)"
-          >
-            <HelpCircle size={18} />
-          </button>
-          <button type="button" className="icon-btn" onClick={onToggleTheme} title="切換深淺色主題">
-            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
-        </div>
-      </header>
-
-      {/* Main Content Area */}
-      <div className="player-content">
-        <div className="player-stage">
-          {loading && (
-            <div className="loading-card no-print">
-              <p>{loading.label}</p>
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${loading.pct}%` }} />
-              </div>
-            </div>
-          )}
-
-          {loadErr && (
-            <div className="alert-error no-print" role="alert">
-              {loadErr}
-            </div>
-          )}
-
-          {songMeta.youtube_id && (
-            <YouTubeSyncPane videoId={songMeta.youtube_id} getClock={getClock} visible={showVideo} />
-          )}
-
-          {syncMap && musicXml && (
-            <ScoreViewer
-              musicXml={musicXml}
-              syncMap={syncMap}
-              currentTimeS={currentTime}
-              playing={playing}
-              syncOffsetMs={syncOffsetMs}
-              selectedMeasure={selectedMeasure}
-              loopRange={loop}
-              zoom={zoom}
-              measuresPerLine={measuresPerLine}
-              theme={theme}
-              onSelectMeasure={handleSelectMeasure}
-            />
-          )}
-
-          {editorOpen && syncMap && (
-            <DrumEditorPanel
-              syncMap={syncMap}
-              measureIndex={selectedMeasure}
-              annotations={songMeta.annotations}
-              dynamics={songMeta.dynamics}
-              lineBreaks={songMeta.line_breaks}
-              swing={songMeta.swing}
-              canUndo={undoStack.length > 0}
-              canRedo={redoStack.length > 0}
-              onUndo={handleUndo}
-              onRedo={handleRedo}
-              onSelectMeasure={(m) => handleSelectMeasure(m, true)}
-              onAudition={(cls, vel) => void engineRef.current?.auditionVoice(cls, vel)}
-              onEditOps={handleEditOps}
-              onSetMeter={async (bpb, mIdx) => {
-                await api.setMeter(song.song_id, bpb, mIdx);
-                await reloadScore();
-              }}
-              onSetAnnotation={async (mIdx, text) => {
-                await api.setAnnotation(song.song_id, mIdx, text);
-                await reloadScore();
-              }}
-              onSetDynamics={async (dyns: DynamicMark[]) => {
-                await api.setDynamics(song.song_id, dyns);
-                await reloadScore();
-              }}
-              onSetSwing={async (sw: SwingMode) => {
-                await api.setSwing(song.song_id, sw);
-                await reloadScore();
-              }}
-              onSetLineBreaks={async (br) => {
-                await api.setLineBreaks(song.song_id, br);
-                await reloadScore();
-              }}
-            />
-          )}
-        </div>
-
-        {/* Settings & Export Side Drawer */}
-        {drawerOpen && (
-          <aside className="side-drawer no-print">
-            <div className="drawer-head">
-              <h2>譜面設定與匯出</h2>
-              <button type="button" className="icon-btn" onClick={() => setDrawerOpen(false)}>
-                <X size={16} />
+            {songMeta.youtube_id && (
+              <button
+                type="button"
+                className={`top-pill-btn ${showVideo ? 'active-teal' : ''}`}
+                onClick={() => setShowVideo((v) => !v)}
+              >
+                <Video size={13} />
+                <span>影片</span>
               </button>
-            </div>
+            )}
+            <button
+              type="button"
+              className={`top-pill-btn ${loop || abMode !== 'idle' ? 'active-teal' : ''}`}
+              onClick={handleToggleAbButton}
+            >
+              <Repeat size={13} />
+              <span>
+                {loop ? `A-B (${loop.startMeasure}-${loop.endMeasure})` : 'A-B 循環'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="top-pill-btn"
+              onClick={() => setHelpOpen(true)}
+            >
+              <HelpCircle size={13} />
+              <span className="hide-xs">使用說明</span>
+            </button>
+            <button
+              type="button"
+              className={`top-pill-btn ${settingsOpen ? 'active-teal' : ''}`}
+              onClick={() => setSettingsOpen((v) => !v)}
+            >
+              <Settings size={13} />
+              <span className="hide-xs">設定</span>
+            </button>
+          </div>
+        </header>
+      )}
 
-            <div className="drawer-group">
-              <h3>版面與拍速</h3>
-              <label className="field-row">
-                <span>譜面縮放 ({Math.round(zoom * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0.65}
-                  max={1.45}
-                  step={0.05}
-                  value={zoom}
-                  onChange={(e) => setZoom(Number(e.target.value))}
-                />
-              </label>
-              <label className="field-row">
-                <span>每行小節數</span>
-                <select
-                  className="inline-select"
-                  value={measuresPerLine}
-                  onChange={(e) => setMeasuresPerLine(Number(e.target.value))}
-                >
-                  {[2, 3, 4, 6, 8].map((n) => (
-                    <option key={n} value={n}>
-                      {n} 小節／行
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field-row">
-                <span>整首拍號</span>
-                <select
-                  className="inline-select"
-                  value={syncMap?.beats_per_bar ?? 4}
-                  onChange={async (e) => {
-                    await api.setMeter(song.song_id, Number(e.target.value));
-                    await reloadScore();
-                  }}
-                >
-                  {[2, 3, 4, 5, 6, 7, 12].map((b) => (
-                    <option key={b} value={b}>
-                      {b}/{[6, 7, 12].includes(b) ? 8 : 4}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="field-row">
-                <span>BPM 校準</span>
-                <div className="bpm-row">
-                  <button
-                    type="button"
-                    className="btn-chip mini"
-                    onClick={() => void applyBpm((syncMap?.bpm ?? 120) / 2)}
-                  >
-                    ÷2
-                  </button>
-                  <input
-                    type="number"
-                    className="bpm-input mono"
-                    min={30}
-                    max={300}
-                    value={bpmInput}
-                    onChange={(e) => setBpmInput(e.target.value)}
-                    onBlur={() => {
-                      const v = Number(bpmInput);
-                      if (Number.isFinite(v) && v >= 30 && v <= 300) void applyBpm(v);
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn-chip mini"
-                    onClick={() => void applyBpm((syncMap?.bpm ?? 120) * 2)}
-                  >
-                    ×2
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="drawer-group">
-              <h3>節拍器與藍牙影音延遲補償</h3>
-              <label className="field-row">
-                <span>節拍器音量 ({Math.round(clickVol * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={clickVol}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setClickVol(v);
-                    engineRef.current?.setClickVolume(v);
-                  }}
-                />
-              </label>
-              <div className="field-row">
-                <span>節拍器細分</span>
-                <div className="segmented">
-                  <button
-                    type="button"
-                    className={clickSub === 1 ? 'active' : ''}
-                    onClick={() => {
-                      setClickSub(1);
-                      engineRef.current?.setClickSubdivision(1);
-                    }}
-                  >
-                    4分拍
-                  </button>
-                  <button
-                    type="button"
-                    className={clickSub === 2 ? 'active' : ''}
-                    onClick={() => {
-                      setClickSub(2);
-                      engineRef.current?.setClickSubdivision(2);
-                    }}
-                  >
-                    8分拍
-                  </button>
-                </div>
-              </div>
-              <label className="field-row">
-                <span>
-                  藍牙補償 <strong className="mono">{syncOffsetMs >= 0 ? `+${syncOffsetMs}` : syncOffsetMs} ms</strong>
-                </span>
-                <input
-                  type="range"
-                  min={-300}
-                  max={300}
-                  step={10}
-                  value={syncOffsetMs}
-                  onChange={(e) => updateSyncOffset(Number(e.target.value))}
-                />
-              </label>
-            </div>
-
-            <div className="drawer-group">
-              <h3>A–B 區間循環練習（亦可 Shift+點擊小節）</h3>
-              <div className="loop-controls">
-                <button
-                  type="button"
-                  className="btn-chip"
-                  onClick={() => setLoopMeasureBounds(selectedMeasure, loop?.endMeasure ?? selectedMeasure)}
-                >
-                  設起點 A (小節 {selectedMeasure})
-                </button>
-                <button
-                  type="button"
-                  className="btn-chip"
-                  onClick={() => setLoopMeasureBounds(loop?.startMeasure ?? selectedMeasure, selectedMeasure)}
-                >
-                  設終點 B (小節 {selectedMeasure})
-                </button>
-                {loop && (
-                  <button type="button" className="btn-chip danger" onClick={clearLoop}>
-                    清除循環 ({loop.startMeasure}–{loop.endMeasure})
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="drawer-group">
-              <h3>匯出反覆摺疊（精簡頁數）</h3>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={foldOpts.repeats}
-                  onChange={(e) => updateFold({ repeats: e.target.checked })}
-                />
-                <span>反覆記號（2–8 小節重複段）</span>
-              </label>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  disabled={!foldOpts.repeats}
-                  checked={foldOpts.endings}
-                  onChange={(e) => updateFold({ endings: e.target.checked })}
-                />
-                <span>一二房（1st / 2nd Ending）</span>
-              </label>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={foldOpts.simile}
-                  onChange={(e) => updateFold({ simile: e.target.checked })}
-                />
-                <span>單小節反覆記號（% Simile）</span>
-              </label>
-              {(foldOpts.repeats || foldOpts.simile) && foldedPreview.before > 0 && (
-                <p className="hint-text">
-                  摺疊後：{foldedPreview.before} → {foldedPreview.after} 小節
-                </p>
-              )}
-            </div>
-
-            <div className="drawer-group">
-              <h3>匯出與列印（無浮水印・本機無限）</h3>
-              <div className="export-buttons">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={exportBusy || !musicXml}
-                  onClick={() => void handleExportPdf()}
-                >
-                  <FileText size={15} />
-                  {exportBusy ? '產生向量 PDF 中…' : '匯出 A4 向量 PDF'}
-                </button>
-                <button type="button" className="btn-secondary" onClick={() => window.print()}>
-                  <Printer size={15} />
-                  直接列印譜面（A4）
-                </button>
-                <button type="button" className="btn-secondary" onClick={handleExportMusicXml}>
-                  <FileCode2 size={15} />
-                  匯出 MusicXML（MuseScore / GP）
-                </button>
-                <button type="button" className="btn-secondary" onClick={handleExportMidi}>
-                  <Download size={15} />
-                  匯出 MIDI（DAW Channel 10）
-                </button>
-              </div>
-            </div>
-          </aside>
-        )}
-      </div>
-
-      {/* Shortcuts & Help Modal */}
-      {helpOpen && (
-        <div className="modal-backdrop no-print" onClick={() => setHelpOpen(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="drawer-head">
-              <h2>使用說明與鍵盤快捷鍵</h2>
-              <button type="button" className="icon-btn" onClick={() => setHelpOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-            <div className="shortcuts-grid">
-              <div><kbd>Space</kbd><span>播放／暫停</span></div>
-              <div><kbd>←</kbd> / <kbd>→</kbd><span>切換上／下一小節</span></div>
-              <div><kbd>[</kbd> / <kbd>]</kbd><span>設定 A–B 循環起訖點</span></div>
-              <div><kbd>Shift + 點擊小節</kbd><span>快速框選 A–B 循環區間</span></div>
-              <div><kbd>-</kbd> / <kbd>+</kbd><span>微調速度（50%–150%，不變調）</span></div>
-              <div><kbd>M</kbd><span>開關節拍器</span></div>
-              <div><kbd>E</kbd><span>展開／收合 11 鼓件編輯器</span></div>
-              <div><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Shift+Z</kbd><span>編輯器復原／重做</span></div>
-              <div><kbd>?</kbd><span>開啟／關閉本說明</span></div>
-            </div>
-            <p className="hint-text">
-              提示：直接點擊譜面任意小節即可跳轉並選取編輯；編輯器中點擊同一格可循環切換變體（Hi-Hat 閉合↔開放、Ride↔Bell、Snare↔Rim↔Flam）。
-            </p>
+      {/* Resume Practice Banner (matches screenshot directly below topbar) */}
+      {!fullscreenScore && resumeBanner && (
+        <div className="resume-banner no-print">
+          <span className="resume-text">
+            已回到上次的練習：第 {resumeBanner.measureIndex} 小節、
+            {Number(resumeBanner.rate.toFixed(2))} 倍速
+          </span>
+          <div className="resume-actions">
+            <button
+              type="button"
+              className="btn-teal-sm"
+              onClick={() => {
+                setResumeBanner(null);
+                void togglePlay();
+              }}
+            >
+              <Play size={12} fill="currentColor" />
+              繼續播放
+            </button>
+            <button
+              type="button"
+              className="resume-ghost-btn"
+              onClick={() => {
+                setResumeBanner(null);
+                applyRate(1.0);
+                engineRef.current?.seek(0);
+                setCurrentTime(0);
+                setSelectedMeasure(1);
+                localStorage.removeItem(`drumsync_resume_${song.song_id}`);
+              }}
+            >
+              從頭開始
+            </button>
+            <button
+              type="button"
+              className="resume-close-btn"
+              onClick={() => setResumeBanner(null)}
+              aria-label="關閉提示"
+            >
+              <X size={14} />
+            </button>
           </div>
         </div>
       )}
 
-      {/* Sticky Studio Practice Control Deck */}
-      <footer className="transport-deck no-print">
-        <div className="scrubber-row">
-          <span className="time-label mono">{fmtTime(currentTime)}</span>
-          <input
-            type="range"
-            className="scrubber"
-            min={0}
-            max={Math.max(duration, 0.1)}
-            step={0.05}
-            value={Math.min(currentTime, duration)}
-            onChange={(e) => {
-              const s = Number(e.target.value);
-              engineRef.current?.seek(s);
-              setCurrentTime(s);
-            }}
-            aria-label="播放進度條"
-          />
-          <span className="time-label mono">{fmtTime(duration)}</span>
+      {/* Re-transcription Progress Banner */}
+      {retransJob && (
+        <div className="retrans-banner no-print">
+          <span>
+            重新轉譜中：{retransJob.stage}（{retransJob.progress}%）
+          </span>
+          <div className="progress-track mini">
+            <div className="progress-fill" style={{ width: `${retransJob.progress}%` }} />
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Stage (Portrait: video top; Landscape/Fullscreen: video left) */}
+      <div className="player-content">
+        <div className={`player-stage ${showVideo && songMeta.youtube_id ? 'with-video' : ''}`}>
+          {songMeta.youtube_id && showVideo && (
+            <div className="video-column no-print">
+              <YouTubeSyncPane videoId={songMeta.youtube_id} getClock={getClock} visible={showVideo} />
+            </div>
+          )}
+
+          <div className="score-column">
+            {loading && (
+              <div className="loading-card no-print">
+                <p>{loading.label}</p>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${loading.pct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {loadErr && (
+              <div className="alert-error no-print" role="alert">
+                {loadErr}
+              </div>
+            )}
+
+            {syncMap && musicXml && (
+              <ScoreViewer
+                musicXml={musicXml}
+                syncMap={syncMap}
+                currentTimeS={currentTime}
+                playing={playing}
+                syncOffsetMs={syncOffsetMs}
+                selectedMeasure={selectedMeasure}
+                selectedRange={selectedRange}
+                editorOpen={editorOpen}
+                abMode={abMode}
+                abStartMeasure={abStartMeasure}
+                loopRange={loop}
+                zoom={zoom}
+                measuresPerLine={measuresPerLine}
+                theme={theme}
+                onSelectMeasure={handleSelectMeasure}
+                onLongPressMeasure={handleLongPressMeasure}
+              />
+            )}
+
+            {editorOpen && syncMap && !fullscreenScore && (
+              <DrumEditorPanel
+                syncMap={syncMap}
+                measureIndex={selectedMeasure}
+                selectedRange={selectedRange}
+                annotations={songMeta.annotations}
+                dynamics={songMeta.dynamics}
+                lineBreaks={songMeta.line_breaks}
+                swing={songMeta.swing}
+                canUndo={undoStack.length > 0}
+                canRedo={redoStack.length > 0}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                onDone={() => {
+                  setEditorOpen(false);
+                  setSelectedRange(null);
+                }}
+                onSelectMeasure={(m) => handleSelectMeasure(m, true)}
+                onAudition={(cls, vel) => void engineRef.current?.auditionVoice(cls, vel)}
+                onEditOps={handleEditOps}
+                onSetMeter={async (bpb, mIdx) => {
+                  await api.setMeter(song.song_id, bpb, mIdx);
+                  await reloadScore();
+                }}
+                onSetAnnotation={async (mIdx, text) => {
+                  await api.setAnnotation(song.song_id, mIdx, text);
+                  await reloadScore();
+                }}
+                onSetDynamics={async (dyns: DynamicMark[]) => {
+                  await api.setDynamics(song.song_id, dyns);
+                  await reloadScore();
+                }}
+                onSetSwing={async (sw: SwingMode) => {
+                  await api.setSwing(song.song_id, sw);
+                  await reloadScore();
+                }}
+                onSetLineBreaks={async (br) => {
+                  await api.setLineBreaks(song.song_id, br);
+                  await reloadScore();
+                }}
+              />
+            )}
+          </div>
         </div>
 
-        <div className="controls-row">
-          <div className="ctrl-cluster">
-            <button
-              type="button"
-              className="play-btn"
-              onClick={() => void togglePlay()}
-              title="播放／暫停 (Space)"
-            >
-              {playing ? <Pause size={20} /> : <Play size={20} fill="currentColor" />}
-            </button>
-            <button
-              type="button"
-              className="btn-chip"
-              onClick={() => void handleCountInPlay()}
-              title="先打一小節預備拍再播放"
-            >
-              預備拍
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => {
-                engineRef.current?.stop();
-                setPlaying(false);
-                setCurrentTime(0);
+        {/* Fullscreen bottom-right collapsible video toggle (when YouTube song) */}
+        {fullscreenScore && songMeta.youtube_id && (
+          <button
+            type="button"
+            className="floating-video-toggle no-print"
+            onClick={() => setShowVideo((v) => !v)}
+            title={showVideo ? '收起影片' : '展開影片'}
+          >
+            {showVideo ? <VideoOff size={18} /> : <Video size={18} />}
+          </button>
+        )}
+
+        {/* Settings Gear Side Drawer */}
+        {settingsOpen && (
+          <div className="drawer-backdrop no-print" onClick={() => setSettingsOpen(false)}>
+            <aside className="side-drawer" onClick={(e) => e.stopPropagation()}>
+              <div className="drawer-head">
+                <h2>設定與匯出</h2>
+                <button type="button" className="ed-icon-btn" onClick={() => setSettingsOpen(false)}>
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="drawer-group">
+                <h3>譜面顯示</h3>
+                <label className="field-row">
+                  <span>譜面大小（{Math.round(zoom * 100)}%）</span>
+                  <input
+                    type="range"
+                    min={0.65}
+                    max={1.45}
+                    step={0.05}
+                    value={zoom}
+                    onChange={(e) => setZoom(Number(e.target.value))}
+                  />
+                </label>
+                <label className="field-row">
+                  <span>每行小節數</span>
+                  <select
+                    className="inline-select"
+                    value={measuresPerLine}
+                    onChange={(e) => setMeasuresPerLine(Number(e.target.value))}
+                  >
+                    {[2, 3, 4, 6, 8].map((n) => (
+                      <option key={n} value={n}>
+                        {n} 小節／行
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="field-row">
+                  <span>外觀主題</span>
+                  <button type="button" className="top-pill-btn" onClick={onToggleTheme}>
+                    {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
+                    <span>{theme === 'light' ? '切換深色模式' : '切換淺色紙本'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="drawer-group">
+                <h3>拍號、拍速與節拍器</h3>
+                <label className="field-row">
+                  <span>整首拍號</span>
+                  <select
+                    className="inline-select"
+                    value={syncMap?.beats_per_bar ?? 4}
+                    onChange={(e) => requestWholeSongMeterChange(Number(e.target.value))}
+                  >
+                    {[2, 3, 4, 5, 6, 7, 12].map((b) => (
+                      <option key={b} value={b}>
+                        {b}/{[6, 7, 12].includes(b) ? 8 : 4}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="field-row">
+                  <span>BPM 校準</span>
+                  <div className="bpm-row">
+                    <button
+                      type="button"
+                      className="ed-tool-btn"
+                      onClick={() => void applyBpm((syncMap?.bpm ?? 120) / 2)}
+                    >
+                      ÷2
+                    </button>
+                    <input
+                      type="number"
+                      className="bpm-input mono"
+                      min={30}
+                      max={300}
+                      value={bpmInput}
+                      onChange={(e) => setBpmInput(e.target.value)}
+                      onBlur={() => {
+                        const v = Number(bpmInput);
+                        if (Number.isFinite(v) && v >= 30 && v <= 300) void applyBpm(v);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="ed-tool-btn"
+                      onClick={() => void applyBpm((syncMap?.bpm ?? 120) * 2)}
+                    >
+                      ×2
+                    </button>
+                  </div>
+                </div>
+                <label className="field-row">
+                  <span>節拍器音量（{Math.round(clickVol * 100)}%）</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={clickVol}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setClickVol(v);
+                      engineRef.current?.setClickVolume(v);
+                    }}
+                  />
+                </label>
+                <label className="field-row">
+                  <span>
+                    藍牙延遲補償 <strong className="mono">{syncOffsetMs >= 0 ? `+${syncOffsetMs}` : syncOffsetMs} ms</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min={-300}
+                    max={300}
+                    step={10}
+                    value={syncOffsetMs}
+                    onChange={(e) => updateSyncOffset(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+
+              <div className="drawer-group">
+                <h3>反覆摺疊（匯出精簡頁數）</h3>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={foldOpts.repeats}
+                    onChange={(e) => updateFold({ repeats: e.target.checked })}
+                  />
+                  <span>反覆記號（2–8 小節重複段）</span>
+                </label>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    disabled={!foldOpts.repeats}
+                    checked={foldOpts.endings}
+                    onChange={(e) => updateFold({ endings: e.target.checked })}
+                  />
+                  <span>一二房（1st / 2nd Ending）</span>
+                </label>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={foldOpts.simile}
+                    onChange={(e) => updateFold({ simile: e.target.checked })}
+                  />
+                  <span>單小節反覆記號（% Simile）</span>
+                </label>
+              </div>
+
+              <div className="drawer-group">
+                <h3>下載 PDF 與匯出</h3>
+                <div className="export-buttons">
+                  <button
+                    type="button"
+                    className={`btn-teal-full ${pdfState === 'ready' ? 'is-ready' : ''}`}
+                    disabled={pdfState === 'preparing' || !musicXml}
+                    onClick={() => void handlePdfButtonClick()}
+                  >
+                    <FileText size={15} />
+                    {pdfState === 'preparing'
+                      ? '準備 PDF 中…'
+                      : pdfState === 'ready'
+                        ? 'PDF 已備妥，再按一次下載'
+                        : '下載 PDF'}
+                  </button>
+                  <p className="hint-text">
+                    要列印時請開啟下載的 PDF 並選擇「列印」（建議使用 Chrome 或 Safari）。
+                  </p>
+                  <div className="export-row-2">
+                    <button type="button" className="btn-outline" onClick={handleExportMidi}>
+                      <Download size={14} />
+                      匯出 MIDI
+                    </button>
+                    <button type="button" className="btn-outline" onClick={handleExportMusicXml}>
+                      <FileCode2 size={14} />
+                      匯出 MusicXML
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom 2-Row Transport Dock (1:1 Screenshot Desktop + Mobile 速度・音源 Sheet) */}
+      <footer className="transport-dock no-print">
+        {/* Row 1: Play Circle + Time + Full-Width Scrubber + Total + Fullscreen */}
+        <div className="dock-row-1">
+          <button
+            type="button"
+            className="dock-play-btn"
+            onClick={() => void togglePlay()}
+            title="播放／暫停 (Space)"
+            aria-label={playing ? '暫停' : '播放'}
+          >
+            {playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
+          </button>
+
+          <span className="dock-time mono">{fmtTime(currentTime)}</span>
+
+          <div className="scrubber-wrap">
+            <input
+              type="range"
+              className="dock-scrubber"
+              min={0}
+              max={Math.max(duration, 0.1)}
+              step={0.05}
+              value={Math.min(currentTime, duration)}
+              style={{ '--pct': `${progressPct}%` } as React.CSSProperties}
+              onChange={(e) => {
+                const s = Number(e.target.value);
+                engineRef.current?.seek(s);
+                setCurrentTime(s);
               }}
-              title="回到開頭"
-            >
-              <RotateCcw size={16} />
-            </button>
+              aria-label="播放進度"
+            />
           </div>
 
-          <div className="ctrl-cluster mixer-cluster">
-            <span className="ctrl-label">
-              分軌混音 <strong className="accent-text">{balanceLabel(balance)}</strong>
-            </span>
-            <div className="slider-with-ends">
+          <span className="dock-time mono">{fmtTime(duration)}</span>
+
+          {/* Mobile compact trigger for 速度・音源 */}
+          {!fullscreenScore && (
+            <button
+              type="button"
+              className={`mobile-drawer-trigger ${mobileSheetOpen ? 'active' : ''}`}
+              onClick={() => setMobileSheetOpen((v) => !v)}
+            >
+              <Sliders size={13} />
+              <span>速度・音源</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={`dock-fs-btn ${fullscreenScore ? 'active' : ''}`}
+            onClick={() => {
+              setFullscreenScore((v) => !v);
+              setSettingsOpen(false);
+              setMobileSheetOpen(false);
+            }}
+            title={fullscreenScore ? '離開純譜面模式' : '進入純譜面模式'}
+          >
+            {fullscreenScore ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
+        </div>
+
+        {/* Row 2 (Desktop): Speed + Single Loop | Metronome (♩ ♫ 𝄾♪) + Count-in | Backing-Drums + Score + Vol */}
+        {!fullscreenScore && (
+          <div className="dock-row-2 desktop-only">
+            {/* Speed & Single Repeat */}
+            <div className="dock-cluster">
+              <span className="dock-label">速度</span>
+              <input
+                type="range"
+                className="dock-slider speed-slider"
+                min={0.5}
+                max={1.5}
+                step={0.05}
+                value={Math.max(0.5, Math.min(1.5, rate))}
+                onChange={(e) => applyRate(Number(e.target.value))}
+                aria-label="播放速度"
+              />
+              {editingRate ? (
+                <input
+                  type="number"
+                  className="rate-inline-input mono"
+                  min={25}
+                  max={200}
+                  autoFocus
+                  value={rateDraft}
+                  onChange={(e) => setRateDraft(e.target.value)}
+                  onBlur={commitRateInput}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitRateInput();
+                    if (e.key === 'Escape') setEditingRate(false);
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="dock-pill mono"
+                  onClick={() => {
+                    setRateDraft(String(Math.round(rate * 100)));
+                    setEditingRate(true);
+                  }}
+                  title="點選直接輸入速度百分比"
+                >
+                  {Math.round(rate * 100)}%
+                </button>
+              )}
+              <span className="dock-pill muted mono" title="目前速度換算 BPM">
+                ♩{effectiveBpm}
+              </span>
+              {Math.abs(rate - 1.0) > 0.005 && (
+                <button
+                  type="button"
+                  className="dock-icon-pill"
+                  onClick={() => applyRate(1.0)}
+                  title="一鍵回到原速 (100%)"
+                >
+                  <RotateCcw size={12} />
+                </button>
+              )}
               <button
                 type="button"
-                className="end-btn"
+                className={`dock-pill ${repeatSong ? 'active-teal' : ''}`}
+                onClick={() => {
+                  const next = !repeatSong;
+                  setRepeatSong(next);
+                  engineRef.current?.setRepeatSong(next);
+                }}
+                title="整首重複播放"
+              >
+                <Repeat1 size={12} />
+                <span>單曲循環</span>
+              </button>
+            </div>
+
+            <span className="dock-sep" />
+
+            {/* Metronome & Count-in */}
+            <div className="dock-cluster">
+              <button
+                type="button"
+                className={`dock-pill ${metronome ? 'active-teal' : ''}`}
+                onClick={() => {
+                  const next = !metronome;
+                  setMetronome(next);
+                  engineRef.current?.setMetronome(next);
+                }}
+                title="開啟／關閉節拍器 (M)"
+              >
+                節拍器
+              </button>
+              <div className="metro-icons" role="group" aria-label="節拍器拍型">
+                <button
+                  type="button"
+                  className={`dock-icon-pill ${clickMode === 'quarter' ? 'active-teal' : ''}`}
+                  onClick={() => {
+                    setClickMode('quarter');
+                    engineRef.current?.setClickMode('quarter');
+                  }}
+                  title="四分音符節拍器"
+                >
+                  <QuarterNoteIcon />
+                </button>
+                <button
+                  type="button"
+                  className={`dock-icon-pill ${clickMode === 'eighth' ? 'active-teal' : ''}`}
+                  onClick={() => {
+                    setClickMode('eighth');
+                    engineRef.current?.setClickMode('eighth');
+                  }}
+                  title="八分音符節拍器"
+                >
+                  <EighthPairIcon />
+                </button>
+                <button
+                  type="button"
+                  className={`dock-icon-pill ${clickMode === 'upbeat' ? 'active-teal' : ''}`}
+                  onClick={() => {
+                    setClickMode('upbeat');
+                    engineRef.current?.setClickMode('upbeat');
+                  }}
+                  title="八分反拍節拍器（只敲 &）"
+                >
+                  <EighthUpbeatIcon />
+                </button>
+              </div>
+              <button
+                type="button"
+                className={`dock-pill ${countIn ? 'active-teal' : ''}`}
+                onClick={() => {
+                  const next = !countIn;
+                  setCountIn(next);
+                  engineRef.current?.setCountInEnabled(next);
+                }}
+                title="開始播放前先數一小節預備拍"
+              >
+                預備拍
+              </button>
+            </div>
+
+            <span className="dock-sep" />
+
+            {/* Source Mixer (伴奏 — slider — 鼓 + status pill + 譜面 + Volume) */}
+            <div className="dock-cluster">
+              <button
+                type="button"
+                className={`dock-end-btn ${balance <= -0.96 ? 'active' : ''}`}
                 onClick={() => {
                   setBalance(-1);
                   engineRef.current?.setBalance(-1);
                 }}
+                title="只聽去鼓伴奏"
               >
-                去鼓伴奏
+                伴奏
               </button>
               <input
                 type="range"
+                className="dock-slider mix-slider"
                 min={-1}
                 max={1}
-                step={0.02}
+                step={0.05}
                 value={balance}
                 onChange={(e) => {
                   const v = Number(e.target.value);
                   setBalance(v);
                   engineRef.current?.setBalance(v);
                 }}
-                aria-label="去鼓伴奏與純鼓混音平衡"
+                aria-label="伴奏與鼓聲平衡"
               />
               <button
                 type="button"
-                className="end-btn"
+                className={`dock-end-btn ${balance >= 0.96 ? 'active' : ''}`}
                 onClick={() => {
                   setBalance(1);
                   engineRef.current?.setBalance(1);
                 }}
+                title="只聽鼓聲"
               >
-                純鼓
+                鼓
+              </button>
+              <button
+                type="button"
+                className="dock-pill muted"
+                onClick={() => {
+                  setBalance(0);
+                  engineRef.current?.setBalance(0);
+                }}
+                title="點擊回到原曲平衡"
+              >
+                {balanceStatusText(balance, scoreDrums)}
+              </button>
+              <button
+                type="button"
+                className={`dock-pill ${scoreDrums ? 'active-teal' : ''}`}
+                onClick={() => {
+                  const next = !scoreDrums;
+                  setScoreDrums(next);
+                  engineRef.current?.setScoreDrums(next);
+                }}
+                title="改為播放依鼓譜與 MuseScore 真實鼓組合成的鼓聲，用於確認譜面是否正確"
+              >
+                譜面
+              </button>
+              <div className="dock-vol">
+                <Volume2 size={14} />
+                <input
+                  type="range"
+                  className="dock-slider vol-slider"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={volume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setVolume(v);
+                    engineRef.current?.setMasterVolume(v);
+                  }}
+                  aria-label="主音量"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </footer>
+
+      {/* Mobile "速度・音源" 3-Tab Bottom Sheet (播放 / 節拍器 / 音源) */}
+      {mobileSheetOpen && !fullscreenScore && (
+        <div className="mobile-sheet-backdrop no-print" onClick={() => setMobileSheetOpen(false)}>
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-tabs">
+              <button
+                type="button"
+                className={mobileTab === 'play' ? 'active' : ''}
+                onClick={() => setMobileTab('play')}
+              >
+                播放
+              </button>
+              <button
+                type="button"
+                className={mobileTab === 'metronome' ? 'active' : ''}
+                onClick={() => setMobileTab('metronome')}
+              >
+                節拍器
+              </button>
+              <button
+                type="button"
+                className={mobileTab === 'source' ? 'active' : ''}
+                onClick={() => setMobileTab('source')}
+              >
+                音源
+              </button>
+              <button
+                type="button"
+                className="mobile-sheet-close"
+                onClick={() => setMobileSheetOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {mobileTab === 'play' && (
+              <div className="mobile-sheet-body">
+                <div className="ms-row">
+                  <span>速度</span>
+                  <strong className="mono">{Math.round(rate * 100)}%（♩{effectiveBpm}）</strong>
+                  {Math.abs(rate - 1) > 0.005 && (
+                    <button type="button" className="dock-pill" onClick={() => applyRate(1)}>
+                      還原原速
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={1.5}
+                  step={0.05}
+                  value={Math.max(0.5, Math.min(1.5, rate))}
+                  onChange={(e) => applyRate(Number(e.target.value))}
+                />
+                <div className="ms-row">
+                  <span>整首重複播放</span>
+                  <button
+                    type="button"
+                    className={`dock-pill ${repeatSong ? 'active-teal' : ''}`}
+                    onClick={() => {
+                      const next = !repeatSong;
+                      setRepeatSong(next);
+                      engineRef.current?.setRepeatSong(next);
+                    }}
+                  >
+                    <Repeat1 size={13} />
+                    單曲循環：{repeatSong ? '開' : '關'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {mobileTab === 'metronome' && (
+              <div className="mobile-sheet-body">
+                <div className="ms-row">
+                  <button
+                    type="button"
+                    className={`dock-pill ${metronome ? 'active-teal' : ''}`}
+                    onClick={() => {
+                      const next = !metronome;
+                      setMetronome(next);
+                      engineRef.current?.setMetronome(next);
+                    }}
+                  >
+                    節拍器：{metronome ? '開' : '關'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`dock-pill ${countIn ? 'active-teal' : ''}`}
+                    onClick={() => {
+                      const next = !countIn;
+                      setCountIn(next);
+                      engineRef.current?.setCountInEnabled(next);
+                    }}
+                  >
+                    預備拍：{countIn ? '開' : '關'}
+                  </button>
+                </div>
+                <div className="ms-row">
+                  <span>拍型</span>
+                  <div className="metro-icons">
+                    <button
+                      type="button"
+                      className={`dock-pill ${clickMode === 'quarter' ? 'active-teal' : ''}`}
+                      onClick={() => {
+                        setClickMode('quarter');
+                        engineRef.current?.setClickMode('quarter');
+                      }}
+                    >
+                      <QuarterNoteIcon /> 四分
+                    </button>
+                    <button
+                      type="button"
+                      className={`dock-pill ${clickMode === 'eighth' ? 'active-teal' : ''}`}
+                      onClick={() => {
+                        setClickMode('eighth');
+                        engineRef.current?.setClickMode('eighth');
+                      }}
+                    >
+                      <EighthPairIcon /> 八分
+                    </button>
+                    <button
+                      type="button"
+                      className={`dock-pill ${clickMode === 'upbeat' ? 'active-teal' : ''}`}
+                      onClick={() => {
+                        setClickMode('upbeat');
+                        engineRef.current?.setClickMode('upbeat');
+                      }}
+                    >
+                      <EighthUpbeatIcon /> 反拍
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {mobileTab === 'source' && (
+              <div className="mobile-sheet-body">
+                <div className="ms-row">
+                  <button
+                    type="button"
+                    className="dock-pill"
+                    onClick={() => {
+                      setBalance(-1);
+                      engineRef.current?.setBalance(-1);
+                    }}
+                  >
+                    只聽伴奏
+                  </button>
+                  <strong>{balanceStatusText(balance, scoreDrums)}</strong>
+                  <button
+                    type="button"
+                    className="dock-pill"
+                    onClick={() => {
+                      setBalance(1);
+                      engineRef.current?.setBalance(1);
+                    }}
+                  >
+                    只聽鼓
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={-1}
+                  max={1}
+                  step={0.05}
+                  value={balance}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setBalance(v);
+                    engineRef.current?.setBalance(v);
+                  }}
+                />
+                <div className="ms-row">
+                  <button
+                    type="button"
+                    className={`dock-pill ${scoreDrums ? 'active-teal' : ''}`}
+                    onClick={() => {
+                      const next = !scoreDrums;
+                      setScoreDrums(next);
+                      engineRef.current?.setScoreDrums(next);
+                    }}
+                  >
+                    譜面鼓聲：{scoreDrums ? '開' : '關'}
+                  </button>
+                  <div className="dock-vol">
+                    <Volume2 size={14} />
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={volume}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setVolume(v);
+                        engineRef.current?.setMasterVolume(v);
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Re-transcribe / Whole-Song Meter Confirm Modal */}
+      {retransModal && (
+        <div className="modal-backdrop no-print" onClick={() => setRetransModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <h2>{retransModal.title}</h2>
+              <button type="button" className="ed-icon-btn" onClick={() => setRetransModal(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <p className="modal-desc">{retransModal.message}</p>
+            <div className="modal-actions">
+              {retransModal.hasEdits ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-teal-sm"
+                    onClick={() => void triggerReanalyse(true, retransModal.targetMeter)}
+                  >
+                    保留手動編輯的小節
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    onClick={() => void triggerReanalyse(false, retransModal.targetMeter)}
+                  >
+                    清除修改、全部重轉
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-teal-sm"
+                  onClick={() => void triggerReanalyse(false, retransModal.targetMeter)}
+                >
+                  開始重新轉譜
+                </button>
+              )}
+              <button type="button" className="resume-ghost-btn" onClick={() => setRetransModal(null)}>
+                取消
               </button>
             </div>
           </div>
+        </div>
+      )}
 
-          <div className="ctrl-cluster speed-cluster">
-            <span className="ctrl-label">
-              <Gauge size={13} /> <strong className="mono">{Math.round(rate * 100)}%</strong>
-            </span>
-            <input
-              type="range"
-              className="mini-slider"
-              min={0.5}
-              max={1.5}
-              step={0.05}
-              value={rate}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setRate(v);
-                engineRef.current?.setRate(v);
-              }}
-              aria-label="變速不變調微調"
-            />
-            <div className="speed-chips">
-              {[0.5, 0.75, 0.85, 1.0, 1.25].map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  className={`btn-chip mini ${Math.abs(rate - r) < 0.01 ? 'active' : ''}`}
-                  onClick={() => {
-                    setRate(r);
-                    engineRef.current?.setRate(r);
-                  }}
-                >
-                  {r}×
-                </button>
-              ))}
+      {/* Merge Conflict Report Modal */}
+      {mergeNotice && (
+        <div className="modal-backdrop no-print" onClick={() => setMergeNotice(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <h2>重新轉譜完成（已合併手動修改）</h2>
+              <button type="button" className="ed-icon-btn" onClick={() => setMergeNotice(null)}>
+                <X size={16} />
+              </button>
             </div>
-          </div>
-
-          <div className="ctrl-cluster">
-            <div className="segmented" title="使用內建 11 聲部鼓組合成器直接播放譜面">
-              {(
-                [
-                  ['off', '原音'],
-                  ['with_band', '譜＋伴奏'],
-                  ['solo', '獨奏鼓譜'],
-                ] as Array<[ScoreMixMode, string]>
-              ).map(([m, label]) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={scoreMix === m ? 'active' : ''}
-                  onClick={() => {
-                    setScoreMix(m);
-                    engineRef.current?.setScoreMix(m);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            {scoreMix === 'with_band' && (
-              <input
-                type="range"
-                className="mini-slider"
-                min={-1}
-                max={1}
-                step={0.05}
-                value={scoreBalance}
-                title="伴奏與合成鼓譜平衡"
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setScoreBalance(v);
-                  engineRef.current?.setScoreBalance(v);
-                }}
-              />
+            {mergeNotice.kept_measures && mergeNotice.kept_measures.length > 0 && (
+              <p className="modal-desc">
+                已保留手動編輯的小節：第 {mergeNotice.kept_measures.join('、')} 小節。
+              </p>
             )}
-
-            <button
-              type="button"
-              className={`btn-chip ${metronome ? 'active' : ''}`}
-              onClick={() => {
-                const next = !metronome;
-                setMetronome(next);
-                engineRef.current?.setMetronome(next);
-              }}
-              title="節拍器 (M)"
-            >
-              <Music2 size={14} />
-              節拍器
-            </button>
-
-            <button
-              type="button"
-              className={`btn-chip ${loop ? 'active' : ''}`}
-              onClick={() => {
-                if (loop) clearLoop();
-                else
-                  setLoopMeasureBounds(
-                    selectedMeasure,
-                    Math.min(syncMap?.measures.length ?? selectedMeasure, selectedMeasure + 1),
-                  );
-              }}
-              title="循環練習 ([ / ])"
-            >
-              <Repeat size={14} />
-              {loop ? `${loop.startMeasure}–${loop.endMeasure}` : '循環'}
-            </button>
-
-            <div className="vol-box">
-              <Volume2 size={15} />
-              <input
-                type="range"
-                className="mini-slider"
-                min={0}
-                max={1}
-                step={0.02}
-                value={volume}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setVolume(v);
-                  engineRef.current?.setMasterVolume(v);
-                }}
-                aria-label="主音量"
-              />
+            {mergeNotice.conflicts && mergeNotice.conflicts.length > 0 && (
+              <div className="conflict-list">
+                <strong>以下小節有合併注意事項：</strong>
+                <ul>
+                  {mergeNotice.conflicts.map((c, idx) => (
+                    <li key={idx}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="btn-teal-sm" onClick={() => setMergeNotice(null)}>
+                知道了
+              </button>
             </div>
           </div>
         </div>
-      </footer>
+      )}
+
+      {/* Comprehensive Help Modal */}
+      {helpOpen && (
+        <div className="modal-backdrop no-print" onClick={() => setHelpOpen(false)}>
+          <div className="modal-card help-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <h2>使用說明與快捷鍵</h2>
+              <button type="button" className="ed-icon-btn" onClick={() => setHelpOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="help-sections">
+              <div>
+                <h4>反覆練習與速度</h4>
+                <p>按上方「A-B 循環」後依序點選起始與結束小節；再按一次取消。整首重複請用下方「單曲循環」。點選速度百分比可直接輸入數值。</p>
+              </div>
+              <div>
+                <h4>節拍器與音源</h4>
+                <p>節拍器右側依序為四分、八分、八分反拍；開啟「預備拍」會在播放前先數一小節。點選「伴奏」或「鼓」可單獨試聽，按「譜面」播放 MuseScore 真實鼓組合成音。</p>
+              </div>
+              <div>
+                <h4>編輯鼓譜</h4>
+                <p>點上方「編輯」後點選小節即可在格子點擊新增／移除音符，點選左側鼓件名稱切換鼓件，捲至下方按「+ 鼓件」加入踏鈸、Crash 2、China、Splash；「力度」列支援跨小節漸強／漸弱；按住 Shift（手機長按）可多選小節隱藏空白前奏。</p>
+              </div>
+              <div className="shortcuts-grid">
+                <div><kbd>Space</kbd><span>播放／暫停</span></div>
+                <div><kbd>←</kbd> / <kbd>→</kbd><span>上／下一小節</span></div>
+                <div><kbd>-</kbd> / <kbd>+</kbd><span>微調速度</span></div>
+                <div><kbd>M</kbd><span>節拍器開關</span></div>
+                <div><kbd>E</kbd><span>編輯模式</span></div>
+                <div><kbd>Cmd/Ctrl+Z</kbd><span>復原／重做</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

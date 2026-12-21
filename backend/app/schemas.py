@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 class YoutubeJobRequest(BaseModel):
     url: str
-    engine: Literal["demucs", "dsp"] = "dsp"
+    engine: Literal["demucs", "dsp"] = "demucs"
     beats_per_bar: int = Field(default=4, ge=2, le=12)
     title: str | None = None
 
@@ -20,8 +20,9 @@ class SongOrderRequest(BaseModel):
 
 
 class ReanalyseRequest(BaseModel):
-    engine: Literal["demucs", "dsp"] = "dsp"
+    engine: Literal["demucs", "dsp"] = "demucs"
     beats_per_bar: int | None = Field(default=None, ge=2, le=12)
+    preserve_edits: bool = False
 
 
 class EditNoteOp(BaseModel):
@@ -49,6 +50,8 @@ class EditNotesRequest(BaseModel):
 class MeterRequest(BaseModel):
     beats_per_bar: int = Field(ge=2, le=12)
     measure_index: int | None = None
+    reanalyse: bool = False
+    preserve_edits: bool = False
 
 
 class BpmUpdateRequest(BaseModel):

@@ -1,9 +1,10 @@
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 
 /**
- * Lazy-loads jsPDF + svg2pdf.js and exports rendered OSMD SVG pages into a compressed A4 vector PDF.
+ * Lazy-loads jsPDF + svg2pdf.js and renders OSMD SVG pages into a compressed A4 vector PDF Blob
+ * (supports the 2-step "準備 PDF -> 點擊下載" workflow for reliable mobile/Safari/Chrome downloads).
  */
-export async function exportMusicXmlToPdf(xml: string, filename: string): Promise<void> {
+export async function prepareMusicXmlPdfBlob(xml: string, measuresPerLine = 4): Promise<Blob> {
   const container = document.createElement('div');
   container.style.cssText =
     'position:absolute;left:-99999px;top:0;width:794px;background:#ffffff;color:#000000;';
@@ -18,8 +19,10 @@ export async function exportMusicXmlToPdf(xml: string, filename: string): Promis
       drawTitle: true,
       drawSubtitle: false,
       drawPartNames: false,
+      drawMeasureNumbers: true,
     });
-    osmd.EngravingRules.RenderXMeasuresPerLineAkaSystem = 4;
+    osmd.EngravingRules.RenderXMeasuresPerLineAkaSystem = measuresPerLine;
+    osmd.EngravingRules.NewSystemAtXMLNewSystemAttribute = true;
     await osmd.load(xml);
     osmd.render();
 
@@ -55,8 +58,19 @@ export async function exportMusicXmlToPdf(xml: string, filename: string): Promis
       });
     }
 
-    pdf.save(filename.endsWith('.pdf') ? filename : `${filename}.pdf`);
+    return pdf.output('blob');
   } finally {
     container.remove();
   }
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }

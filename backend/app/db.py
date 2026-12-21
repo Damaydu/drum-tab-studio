@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .engine.base import CURRENT_TRANSCRIBER_VERSION
+
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 SONGS_DIR = DATA_DIR / "songs"
 DB_PATH = DATA_DIR / "drumsync.db"
@@ -33,7 +35,9 @@ def init_db() -> None:
             measures INTEGER NOT NULL DEFAULT 0,
             youtube_id TEXT,
             source_url TEXT,
-            engine TEXT NOT NULL DEFAULT 'dsp',
+            engine TEXT NOT NULL DEFAULT 'demucs',
+            transcriber_version TEXT NOT NULL DEFAULT 'v1-dsp',
+            edited_measures_json TEXT NOT NULL DEFAULT '[]',
             swing TEXT NOT NULL DEFAULT 'off',
             annotations_json TEXT NOT NULL DEFAULT '{}',
             dynamics_json TEXT NOT NULL DEFAULT '[]',
@@ -49,9 +53,10 @@ def init_db() -> None:
             status TEXT NOT NULL,
             progress INTEGER NOT NULL DEFAULT 0,
             stage TEXT NOT NULL DEFAULT '',
-            engine TEXT NOT NULL DEFAULT 'dsp',
+            engine TEXT NOT NULL DEFAULT 'demucs',
             title TEXT,
             error TEXT,
+            result_json TEXT,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         );
@@ -64,11 +69,26 @@ def init_db() -> None:
         );
         """
     )
+
+    # Safe schema migrations for existing SQLite databases
+    song_cols = {row["name"] for row in cur.execute("PRAGMA table_info(songs)").fetchall()}
+    if "transcriber_version" not in song_cols:
+        cur.execute("ALTER TABLE songs ADD COLUMN transcriber_version TEXT NOT NULL DEFAULT 'v1-dsp'")
+    if "edited_measures_json" not in song_cols:
+        cur.execute("ALTER TABLE songs ADD COLUMN edited_measures_json TEXT NOT NULL DEFAULT '[]'")
+
+    job_cols = {row["name"] for row in cur.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "result_json" not in job_cols:
+        cur.execute("ALTER TABLE jobs ADD COLUMN result_json TEXT")
+
     conn.commit()
     conn.close()
 
 
 def row_to_song(row: sqlite3.Row) -> dict[str, Any]:
+    tv = row["transcriber_version"] or "v1-dsp"
+    is_demo = bool(row["demo"])
+    edited_measures = json.loads(row["edited_measures_json"] or "[]")
     return {
         "song_id": row["song_id"],
         "title": row["title"],
@@ -79,12 +99,15 @@ def row_to_song(row: sqlite3.Row) -> dict[str, Any]:
         "youtube_id": row["youtube_id"],
         "source_url": row["source_url"],
         "engine": row["engine"],
+        "transcriber_version": tv,
+        "has_new_version": (not is_demo) and (tv != CURRENT_TRANSCRIBER_VERSION),
+        "edited_measures": edited_measures,
         "swing": row["swing"],
         "annotations": json.loads(row["annotations_json"] or "{}"),
         "dynamics": json.loads(row["dynamics_json"] or "[]"),
         "line_breaks": json.loads(row["line_breaks_json"] or "[]"),
         "sort_order": row["sort_order"],
-        "demo": bool(row["demo"]),
+        "demo": is_demo,
         "created_at": row["created_at"],
     }
 
@@ -109,9 +132,10 @@ def upsert_song(song: dict[str, Any]) -> None:
         """
         INSERT INTO songs (
             song_id, title, duration_ms, bpm, beats_per_bar, measures,
-            youtube_id, source_url, engine, swing, annotations_json,
-            dynamics_json, line_breaks_json, sort_order, demo, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            youtube_id, source_url, engine, transcriber_version, edited_measures_json,
+            swing, annotations_json, dynamics_json, line_breaks_json,
+            sort_order, demo, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(song_id) DO UPDATE SET
             title=excluded.title,
             duration_ms=excluded.duration_ms,
@@ -121,6 +145,8 @@ def upsert_song(song: dict[str, Any]) -> None:
             youtube_id=excluded.youtube_id,
             source_url=excluded.source_url,
             engine=excluded.engine,
+            transcriber_version=excluded.transcriber_version,
+            edited_measures_json=excluded.edited_measures_json,
             swing=excluded.swing,
             annotations_json=excluded.annotations_json,
             dynamics_json=excluded.dynamics_json,
@@ -135,7 +161,9 @@ def upsert_song(song: dict[str, Any]) -> None:
             int(song.get("measures", 0)),
             song.get("youtube_id"),
             song.get("source_url"),
-            song.get("engine", "dsp"),
+            song.get("engine", "demucs"),
+            song.get("transcriber_version", CURRENT_TRANSCRIBER_VERSION),
+            json.dumps(sorted(set(int(x) for x in (song.get("edited_measures") or [])))),
             song.get("swing", "off"),
             json.dumps(song.get("annotations", {}), ensure_ascii=False),
             json.dumps(song.get("dynamics", []), ensure_ascii=False),
@@ -163,7 +191,7 @@ def update_song_field(song_id: str, **fields: Any) -> None:
     cols = []
     vals = []
     for k, v in fields.items():
-        if k in ("annotations", "dynamics", "line_breaks"):
+        if k in ("annotations", "dynamics", "line_breaks", "edited_measures"):
             cols.append(f"{k}_json = ?")
             vals.append(json.dumps(v, ensure_ascii=False))
         else:
@@ -175,13 +203,22 @@ def update_song_field(song_id: str, **fields: Any) -> None:
     conn.close()
 
 
+def mark_measures_edited(song_id: str, measure_indices: list[int]) -> list[int]:
+    song = get_song(song_id)
+    if not song:
+        return []
+    merged = sorted(set(int(x) for x in song.get("edited_measures") or []) | set(int(x) for x in measure_indices if x > 0))
+    update_song_field(song_id, edited_measures=merged)
+    return merged
+
+
 def create_job(job_id: str, song_id: str, engine: str, title: str | None = None) -> dict[str, Any]:
     now = time.time()
     conn = get_conn()
     conn.execute(
         """
-        INSERT INTO jobs (job_id, song_id, status, progress, stage, engine, title, error, created_at, updated_at)
-        VALUES (?, ?, 'queued', 0, '排隊中…', ?, ?, NULL, ?, ?)
+        INSERT INTO jobs (job_id, song_id, status, progress, stage, engine, title, error, result_json, created_at, updated_at)
+        VALUES (?, ?, 'queued', 0, '排隊中…', ?, ?, NULL, NULL, ?, ?)
         """,
         (job_id, song_id, engine, title, now, now),
     )
@@ -197,6 +234,7 @@ def update_job(
     stage: str | None = None,
     title: str | None = None,
     error: str | None = None,
+    result: dict[str, Any] | None = None,
 ) -> None:
     conn = get_conn()
     cols = ["updated_at = ?"]
@@ -216,6 +254,9 @@ def update_job(
     if error is not None:
         cols.append("error = ?")
         vals.append(error)
+    if result is not None:
+        cols.append("result_json = ?")
+        vals.append(json.dumps(result, ensure_ascii=False))
     vals.append(job_id)
     conn.execute(f"UPDATE jobs SET {', '.join(cols)} WHERE job_id = ?", vals)
     conn.commit()
@@ -226,7 +267,12 @@ def get_job(job_id: str) -> dict[str, Any] | None:
     conn = get_conn()
     row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     conn.close()
-    return dict(row) if row else None
+    if not row:
+        return None
+    d = dict(row)
+    raw_res = d.pop("result_json", None)
+    d["result"] = json.loads(raw_res) if raw_res else None
+    return d
 
 
 def list_playlists() -> list[dict[str, Any]]:

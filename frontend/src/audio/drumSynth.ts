@@ -1,50 +1,61 @@
 import type { DrumClass } from '../types';
 
 /**
- * 11-voice procedural OfflineAudioContext drum synthesizer (mirrors DrumSync's built-in synth architecture).
- * Pre-renders studio-normalized AudioBuffers so score playback works offline with zero external sample dependencies.
+ * 15-voice procedural OfflineAudioContext drum synthesizer (fallback when MuseScore samples fail to load).
  */
 
 const VOICES: DrumClass[] = [
   'kick',
   'snare',
+  'snare_rim',
   'hihat',
   'hihat_open',
+  'hihat_pedal',
   'ride',
   'ride_bell',
   'cymbal',
+  'crash2',
+  'china',
+  'splash',
   'tom',
   'tom2',
   'floor_tom',
-  'snare_rim',
 ];
 
 const PEAK_TARGET: Record<DrumClass, number> = {
-  kick: 0.62,
-  snare: 0.52,
-  hihat: 0.24,
-  hihat_open: 0.25,
-  ride: 0.24,
-  ride_bell: 0.28,
-  cymbal: 0.30,
-  tom: 0.48,
-  tom2: 0.48,
-  floor_tom: 0.52,
-  snare_rim: 0.42,
+  kick: 0.72,
+  snare: 0.62,
+  snare_rim: 0.50,
+  hihat: 0.30,
+  hihat_open: 0.34,
+  hihat_pedal: 0.28,
+  ride: 0.30,
+  ride_bell: 0.34,
+  cymbal: 0.38,
+  crash2: 0.38,
+  china: 0.40,
+  splash: 0.34,
+  tom: 0.56,
+  tom2: 0.56,
+  floor_tom: 0.60,
 };
 
 const VOICE_DUR: Record<DrumClass, number> = {
   kick: 0.45,
   snare: 0.30,
+  snare_rim: 0.09,
   hihat: 0.08,
-  hihat_open: 0.40,
-  ride: 0.70,
+  hihat_open: 0.48,
+  hihat_pedal: 0.11,
+  ride: 0.75,
   ride_bell: 0.90,
-  cymbal: 1.30,
+  cymbal: 1.35,
+  crash2: 1.45,
+  china: 1.10,
+  splash: 0.65,
   tom: 0.45,
   tom2: 0.50,
-  floor_tom: 0.60,
-  snare_rim: 0.08,
+  floor_tom: 0.62,
 };
 
 function makeNoiseBuffer(ctx: BaseAudioContext, dur: number): AudioBuffer {
@@ -133,24 +144,28 @@ function buildVoiceGraph(ctx: OfflineAudioContext, voice: DrumClass, dur: number
       break;
     case 'hihat': {
       const hp = makeFilter(ctx, 'highpass', 7200, 0.7);
-      const env = makeEnv(ctx, 0.8, 0.06);
-      hp.connect(env).connect(out);
+      hp.connect(makeEnv(ctx, 0.8, 0.06)).connect(out);
       makeNoise(ctx, dur).connect(hp);
       addMetallicCluster(ctx, 320, dur, hp);
       break;
     }
+    case 'hihat_pedal': {
+      const bp = makeFilter(ctx, 'bandpass', 5800, 1.2);
+      bp.connect(makeEnv(ctx, 0.85, 0.085, 0.002)).connect(out);
+      makeNoise(ctx, dur).connect(bp);
+      addMetallicCluster(ctx, 340, dur, bp);
+      break;
+    }
     case 'hihat_open': {
       const hp = makeFilter(ctx, 'highpass', 6500, 0.7);
-      const env = makeEnv(ctx, 0.85, 0.36);
-      hp.connect(env).connect(out);
+      hp.connect(makeEnv(ctx, 0.85, 0.44)).connect(out);
       makeNoise(ctx, dur).connect(hp);
       addMetallicCluster(ctx, 320, dur, hp);
       break;
     }
     case 'ride': {
       const bp = makeFilter(ctx, 'bandpass', 5200, 1.1);
-      const env = makeEnv(ctx, 0.7, 0.62);
-      bp.connect(env).connect(out);
+      bp.connect(makeEnv(ctx, 0.7, 0.68)).connect(out);
       makeNoise(ctx, dur).connect(bp);
       addMetallicCluster(ctx, 410, dur, bp);
       break;
@@ -169,12 +184,26 @@ function buildVoiceGraph(ctx: OfflineAudioContext, voice: DrumClass, dur: number
       makeNoise(ctx, 0.025).connect(makeFilter(ctx, 'highpass', 4000)).connect(makeEnv(ctx, 0.35, 0.02)).connect(out);
       break;
     }
-    case 'cymbal': {
-      const hp = makeFilter(ctx, 'highpass', 3800, 0.5);
-      const env = makeEnv(ctx, 0.9, 1.15);
-      hp.connect(env).connect(out);
+    case 'cymbal':
+    case 'crash2': {
+      const hp = makeFilter(ctx, 'highpass', voice === 'crash2' ? 3300 : 3800, 0.5);
+      hp.connect(makeEnv(ctx, 0.9, voice === 'crash2' ? 1.25 : 1.15)).connect(out);
       makeNoise(ctx, dur).connect(hp);
-      addMetallicCluster(ctx, 290, dur, hp);
+      addMetallicCluster(ctx, voice === 'crash2' ? 260 : 290, dur, hp);
+      break;
+    }
+    case 'china': {
+      const bp = makeFilter(ctx, 'bandpass', 3100, 0.9);
+      bp.connect(makeEnv(ctx, 0.95, 0.9)).connect(out);
+      makeNoise(ctx, dur).connect(bp);
+      addMetallicCluster(ctx, 235, dur, bp);
+      break;
+    }
+    case 'splash': {
+      const hp = makeFilter(ctx, 'highpass', 5600, 0.6);
+      hp.connect(makeEnv(ctx, 0.9, 0.55)).connect(out);
+      makeNoise(ctx, dur).connect(hp);
+      addMetallicCluster(ctx, 480, dur, hp);
       break;
     }
     case 'tom':
@@ -192,9 +221,15 @@ function buildVoiceGraph(ctx: OfflineAudioContext, voice: DrumClass, dur: number
   }
 }
 
+export interface DrumVoiceSample {
+  buffer: AudioBuffer;
+  gain: number;
+  filterHz?: number;
+}
+
 export interface DrumKit {
-  source: 'synth';
-  voice: (cls: DrumClass, velocity?: number) => { buffer: AudioBuffer; gain: number } | null;
+  source: 'musescore' | 'synth';
+  voice: (cls: DrumClass, velocity?: number) => DrumVoiceSample | null;
 }
 
 export async function buildProceduralDrumKit(sampleRate: number): Promise<DrumKit> {

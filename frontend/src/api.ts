@@ -108,13 +108,22 @@ export const api = {
 
   jobStatus: (jobId: string) => jsonFetch<JobStatus>(`/api/jobs/${encodeURIComponent(jobId)}`),
 
-  reanalyseSong: (songId: string, engine: EngineId, beats_per_bar?: number) =>
+  reanalyseSong: (
+    songId: string,
+    engine: EngineId,
+    beats_per_bar?: number,
+    preserve_edits = false,
+  ) =>
     jsonFetch<{ job_id: string; song_id: string; job: JobStatus }>(
       `/api/songs/${encodeURIComponent(songId)}/reanalyse`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ engine, ...(beats_per_bar ? { beats_per_bar } : {}) }),
+        body: JSON.stringify({
+          engine,
+          preserve_edits,
+          ...(beats_per_bar ? { beats_per_bar } : {}),
+        }),
       },
     ),
 
@@ -141,14 +150,22 @@ export const api = {
       body: JSON.stringify({ ops, commit: true }),
     }),
 
-  setMeter: (songId: string, beats_per_bar: number, measure_index?: number) =>
-    jsonFetch<{ ok: boolean; sync_map: SyncMap }>(
+  setMeter: (
+    songId: string,
+    beats_per_bar: number,
+    measure_index?: number,
+    reanalyse = false,
+    preserve_edits = false,
+  ) =>
+    jsonFetch<{ ok: boolean; reanalysing?: boolean; job_id?: string; job?: JobStatus; sync_map?: SyncMap }>(
       `/api/songs/${encodeURIComponent(songId)}/meter`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           beats_per_bar,
+          reanalyse,
+          preserve_edits,
           ...(measure_index !== undefined ? { measure_index } : {}),
         }),
       },

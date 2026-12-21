@@ -9,12 +9,12 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import db
 from .engine.audio_io import extract_youtube_id
-from .engine.base import DRUM_CLASSES, SUBDIVISION_DENOM
+from .engine.base import CURRENT_TRANSCRIBER_VERSION, DRUM_CLASSES, SUBDIVISION_DENOM, base_voice
 from .engine.demo_generator import create_demo_song
 from .engine.notation import generate_midi_bytes, generate_musicxml
 from .engine.pipeline import get_engine_status, run_transcription_pipeline
@@ -35,8 +35,8 @@ from .schemas import (
     YoutubeJobRequest,
 )
 
-APP_VERSION = "v1.0.0-local"
-MAX_UPLOAD_BYTES = 95 * 1024 * 1024  # 95 MB, matching DrumSync
+APP_VERSION = "v2.0.0-local"
+MAX_UPLOAD_BYTES = 95 * 1024 * 1024
 
 app = FastAPI(title="DrumSync Studio Local API", version=APP_VERSION)
 app.add_middleware(
@@ -89,16 +89,6 @@ def _save_sync_map_and_regenerate(song_id: str, sync_map: dict) -> dict:
     return sync_map
 
 
-def _base_voice(drum_class: str) -> str:
-    if drum_class == "hihat_open":
-        return "hihat"
-    if drum_class == "ride_bell":
-        return "ride"
-    if drum_class == "snare_rim":
-        return "snare"
-    return drum_class
-
-
 def _ensure_demo_song() -> None:
     if db.list_songs():
         return
@@ -116,6 +106,8 @@ def _ensure_demo_song() -> None:
             "youtube_id": None,
             "source_url": None,
             "engine": "studio-stems",
+            "transcriber_version": CURRENT_TRANSCRIBER_VERSION,
+            "edited_measures": [],
             "swing": "off",
             "annotations": info["annotations"],
             "dynamics": info["dynamics"],
@@ -135,7 +127,11 @@ def on_startup() -> None:
 
 @app.get("/api/version")
 def api_version():
-    return {"version": APP_VERSION, "mode": "local"}
+    return {
+        "version": APP_VERSION,
+        "transcriber_version": CURRENT_TRANSCRIBER_VERSION,
+        "mode": "local",
+    }
 
 
 @app.get("/api/engines")
@@ -181,6 +177,8 @@ def api_reset_demo():
             "youtube_id": None,
             "source_url": None,
             "engine": "studio-stems",
+            "transcriber_version": CURRENT_TRANSCRIBER_VERSION,
+            "edited_measures": [],
             "swing": "off",
             "annotations": info["annotations"],
             "dynamics": info["dynamics"],
@@ -244,6 +242,8 @@ def _run_job_bg(
     beats_per_bar: int,
     title_override: str | None = None,
     cleanup_source_file: Path | None = None,
+    preserve_edits: bool = False,
+    meter_changed: bool = False,
 ) -> None:
     db.update_job(job_id, status="running", progress=1, stage="啟動轉譜管線…")
 
@@ -261,6 +261,12 @@ def _run_job_bg(
             engine=engine,
             beats_per_bar=beats_per_bar,
             on_progress=on_progress,
+            preserve_edits=preserve_edits,
+            edited_measures=(existing["edited_measures"] if existing else []),
+            annotations=(existing["annotations"] if existing else {}),
+            dynamics=(existing["dynamics"] if existing else []),
+            line_breaks=(existing["line_breaks"] if existing else []),
+            meter_changed=meter_changed,
         )
         db.upsert_song(
             {
@@ -273,16 +279,25 @@ def _run_job_bg(
                 "youtube_id": res.get("youtube_id") or (existing["youtube_id"] if existing else None),
                 "source_url": res.get("source_url") or (existing["source_url"] if existing else None),
                 "engine": res["engine"],
-                "swing": existing["swing"] if existing else "off",
-                "annotations": existing["annotations"] if existing else {},
-                "dynamics": existing["dynamics"] if existing else [],
-                "line_breaks": existing["line_breaks"] if existing else [],
+                "transcriber_version": res.get("transcriber_version", CURRENT_TRANSCRIBER_VERSION),
+                "edited_measures": res.get("edited_measures", []),
+                "swing": existing["swing"] if (existing and preserve_edits) else "off",
+                "annotations": existing["annotations"] if (existing and preserve_edits) else {},
+                "dynamics": existing["dynamics"] if (existing and preserve_edits) else [],
+                "line_breaks": existing["line_breaks"] if (existing and preserve_edits) else [],
                 "sort_order": existing["sort_order"] if existing else 0,
                 "demo": False,
                 "created_at": existing["created_at"] if existing else time.time(),
             }
         )
-        db.update_job(job_id, status="completed", progress=100, stage="完成", title=res["title"])
+        db.update_job(
+            job_id,
+            status="completed",
+            progress=100,
+            stage="完成",
+            title=res["title"],
+            result=res.get("merge_report"),
+        )
     except Exception as exc:
         db.update_job(job_id, status="failed", stage="失敗", error=str(exc))
     finally:
@@ -314,11 +329,11 @@ def api_create_youtube_job(req: YoutubeJobRequest):
 @app.post("/api/jobs/upload")
 async def api_upload_job(
     file: UploadFile = File(...),
-    engine: str = Form("dsp"),
+    engine: str = Form("demucs"),
     beats_per_bar: int = Form(4),
 ):
     if engine not in ("demucs", "dsp"):
-        engine = "dsp"
+        engine = "demucs"
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="檔案超過 95 MB 上限")
@@ -369,6 +384,7 @@ def api_reanalyse_song(song_id: str, req: ReanalyseRequest):
         raise HTTPException(status_code=400, detail="此歌曲沒有保留原始音訊 source.wav 無法重新分析")
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     bpb = req.beats_per_bar or song["beats_per_bar"]
+    meter_changed = bpb != song["beats_per_bar"]
     job = db.create_job(job_id, song_id, engine=req.engine, title=song["title"])
     executor.submit(
         _run_job_bg,
@@ -380,6 +396,8 @@ def api_reanalyse_song(song_id: str, req: ReanalyseRequest):
         bpb,
         song["title"],
         None,
+        req.preserve_edits,
+        meter_changed,
     )
     return {"job_id": job_id, "song_id": song_id, "job": job}
 
@@ -410,26 +428,33 @@ def api_song_file(song_id: str, filename: str):
 def api_edit_notes(song_id: str, req: EditNotesRequest):
     sync_map = _load_sync_map(song_id)
     measures_by_idx = {int(m["measure_index"]): m for m in sync_map.get("measures") or []}
+    touched_measures: list[int] = []
 
     for op in req.ops:
         if op.op == "hide_measures":
-            for mi in op.measure_indices or ([] if op.measure_index is None else [op.measure_index]):
+            targets = op.measure_indices or ([] if op.measure_index is None else [op.measure_index])
+            for mi in targets:
                 if mi in measures_by_idx:
                     measures_by_idx[mi]["hidden"] = True
+                    touched_measures.append(mi)
             continue
         if op.op == "unhide_measures":
             if op.measure_indices:
                 for mi in op.measure_indices:
                     if mi in measures_by_idx:
                         measures_by_idx[mi]["hidden"] = False
+                        touched_measures.append(mi)
             else:
-                for m in measures_by_idx.values():
-                    m["hidden"] = False
+                for mi, m in measures_by_idx.items():
+                    if m.get("hidden"):
+                        m["hidden"] = False
+                        touched_measures.append(mi)
             continue
 
         if op.measure_index is None or op.measure_index not in measures_by_idx:
             continue
         m = measures_by_idx[op.measure_index]
+        touched_measures.append(op.measure_index)
 
         if op.op == "clear_measure":
             m["notes"] = []
@@ -442,8 +467,7 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
         if op.beat is None or op.subdivision is None or not op.drum_class:
             continue
 
-        target_base = _base_voice(op.drum_class)
-        # Remove existing note at same (beat, subdivision, subdivision_type, base_voice)
+        target_base = base_voice(op.drum_class)
         m["notes"] = [
             n
             for n in m["notes"]
@@ -451,7 +475,7 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
                 n["quantized_position"]["beat"] == op.beat
                 and n["quantized_position"]["subdivision"] == op.subdivision
                 and n["quantized_position"]["subdivision_type"] == op.subdivision_type
-                and _base_voice(n["drum_class"]) == target_base
+                and base_voice(n["drum_class"]) == target_base
             )
         ]
 
@@ -462,7 +486,7 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
             denom = SUBDIVISION_DENOM.get(op.subdivision_type, 4)
             frac = (op.beat - 1 + op.subdivision / float(denom)) / max(bpb, 1)
             orig_ms = round(m["start_ms"] + frac * (m["end_ms"] - m["start_ms"]), 1)
-            vel = op.velocity if op.velocity is not None else (0.18 if op.ghost else (0.95 if op.accent else 0.72))
+            vel = op.velocity if op.velocity is not None else (0.20 if op.ghost else (0.95 if op.accent else 0.74))
             m["notes"].append(
                 {
                     "drum_class": op.drum_class,
@@ -489,17 +513,48 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
                 )
             )
 
+    if touched_measures:
+        db.mark_measures_edited(song_id, touched_measures)
+
     _save_sync_map_and_regenerate(song_id, sync_map)
     return {"ok": True, "sync_map": sync_map}
 
 
 @app.post("/api/songs/{song_id}/meter")
 def api_set_meter(song_id: str, req: MeterRequest):
+    song = db.get_song(song_id)
+    if not song:
+        raise HTTPException(status_code=404, detail="找不到這首歌")
+
+    # Whole-song meter change with reanalyse=True triggers real re-transcription (per user spec)
+    if req.measure_index is None and req.reanalyse:
+        src_wav = _song_dir(song_id) / "source.wav"
+        if src_wav.exists():
+            eng_status = get_engine_status()
+            target_engine = "demucs" if song["engine"] == "demucs" or eng_status["default_engine"] == "demucs" else "dsp"
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+            job = db.create_job(job_id, song_id, engine=target_engine, title=song["title"])
+            executor.submit(
+                _run_job_bg,
+                job_id,
+                song_id,
+                "file",
+                str(src_wav),
+                target_engine,
+                req.beats_per_bar,
+                song["title"],
+                None,
+                req.preserve_edits,
+                True,
+            )
+            return {"ok": True, "reanalysing": True, "job_id": job_id, "job": job}
+
     sync_map = _load_sync_map(song_id)
     if req.measure_index is not None:
         for m in sync_map.get("measures") or []:
             if int(m["measure_index"]) == req.measure_index:
                 m["beats_per_bar"] = req.beats_per_bar
+                db.mark_measures_edited(song_id, [req.measure_index])
                 break
     else:
         sync_map["beats_per_bar"] = req.beats_per_bar
@@ -507,7 +562,7 @@ def api_set_meter(song_id: str, req: MeterRequest):
             if not m.get("pickup"):
                 m["beats_per_bar"] = req.beats_per_bar
     _save_sync_map_and_regenerate(song_id, sync_map)
-    return {"ok": True, "sync_map": sync_map}
+    return {"ok": True, "reanalysing": False, "sync_map": sync_map}
 
 
 @app.post("/api/songs/{song_id}/bpm")
@@ -652,8 +707,8 @@ else:
             content=(
                 "<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
                 "<title>DrumSync Studio — Frontend Not Built</title>"
-                "<style>body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;"
-                "max-width:640px;margin:64px auto;padding:0 24px;line-height:1.6}code,pre{background:#222;"
+                "<style>body{font-family:system-ui,-apple-system,sans-serif;background:#f5f5f3;color:#1c1e21;"
+                "max-width:640px;margin:64px auto;padding:0 24px;line-height:1.6}code,pre{background:#e8e8e3;"
                 "padding:2px 6px;border-radius:6px}pre{padding:12px 16px;overflow:auto}</style></head><body>"
                 "<h1>前端尚未建置（frontend/dist 不存在）</h1>"
                 "<p>請在專案根目錄執行以下指令建置前端後再重試：</p>"
