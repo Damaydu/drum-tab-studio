@@ -19,10 +19,10 @@ class DemucsStemSeparator(BaseStemSeparator):
 
     def is_available(self) -> bool:
         try:
-            import demucs  # noqa: F401
+            import demucs.separate  # noqa: F401
             import torch  # noqa: F401
             return True
-        except ImportError:
+        except Exception:
             return False
 
     def separate(

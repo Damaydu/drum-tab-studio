@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import db
@@ -629,8 +629,9 @@ def api_delete_playlist(pid: str):
 
 # Serve built frontend dist if present
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
-if FRONTEND_DIST.exists():
-    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
+if (FRONTEND_DIST / "index.html").is_file():
+    if (FRONTEND_DIST / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
@@ -640,3 +641,24 @@ if FRONTEND_DIST.exists():
         if candidate.is_file():
             return FileResponse(candidate)
         return FileResponse(FRONTEND_DIST / "index.html")
+else:
+
+    @app.get("/{full_path:path}")
+    def frontend_not_built(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return HTMLResponse(
+            status_code=503,
+            content=(
+                "<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+                "<title>DrumSync Studio — Frontend Not Built</title>"
+                "<style>body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;"
+                "max-width:640px;margin:64px auto;padding:0 24px;line-height:1.6}code,pre{background:#222;"
+                "padding:2px 6px;border-radius:6px}pre{padding:12px 16px;overflow:auto}</style></head><body>"
+                "<h1>前端尚未建置（frontend/dist 不存在）</h1>"
+                "<p>請在專案根目錄執行以下指令建置前端後再重試：</p>"
+                "<pre>npm --prefix frontend install &amp;&amp; npm --prefix frontend run build</pre>"
+                "<p>或直接重新執行 <code>./setup.sh</code> 與 <code>./start.sh</code>。</p>"
+                "</body></html>"
+            ),
+        )
