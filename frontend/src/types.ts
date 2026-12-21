@@ -19,6 +19,7 @@ export type SubdivisionType = 'straight' | 'triplet' | 'sextuplet' | 'thirtyseco
 export type SwingMode = 'off' | '8th' | '16th';
 export type ClickMode = 'quarter' | 'eighth' | 'upbeat';
 export type EngineId = 'demucs' | 'dsp';
+export type TempoMode = 'auto' | 'ballad';
 
 export interface QuantizedPosition {
   beat: number;

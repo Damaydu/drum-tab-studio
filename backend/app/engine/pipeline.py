@@ -128,6 +128,7 @@ def run_transcription_pipeline(
     title_override: str | None = None,
     engine: str = "demucs",
     beats_per_bar: int = 4,
+    tempo_mode: str = "auto",
     on_progress: ProgressCallback | None = None,
     preserve_edits: bool = False,
     edited_measures: list[int] | None = None,
@@ -181,7 +182,8 @@ def run_transcription_pipeline(
 
         # 3. Beat tracking + drum transcription (use neural models unless pure DSP requested and neural not preferred)
         use_neural = (chosen == "demucs") or is_adtof_available()
-        transcriber = ElevenClassDrumTranscriber(use_neural=use_neural)
+        t_mode = "ballad" if tempo_mode == "ballad" else "auto"
+        transcriber = ElevenClassDrumTranscriber(use_neural=use_neural, tempo_mode=t_mode)
         sync_map = transcriber.transcribe(
             drums_wav=sep_res.drums_wav,
             original_wav=sep_res.original_wav,

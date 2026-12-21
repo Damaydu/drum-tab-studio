@@ -244,6 +244,7 @@ def _run_job_bg(
     cleanup_source_file: Path | None = None,
     preserve_edits: bool = False,
     meter_changed: bool = False,
+    tempo_mode: str = "auto",
 ) -> None:
     db.update_job(job_id, status="running", progress=1, stage="啟動轉譜管線…")
 
@@ -260,6 +261,7 @@ def _run_job_bg(
             title_override=title_override,
             engine=engine,
             beats_per_bar=beats_per_bar,
+            tempo_mode=tempo_mode,
             on_progress=on_progress,
             preserve_edits=preserve_edits,
             edited_measures=(existing["edited_measures"] if existing else []),
@@ -322,6 +324,10 @@ def api_create_youtube_job(req: YoutubeJobRequest):
         req.engine,
         req.beats_per_bar,
         req.title,
+        None,
+        False,
+        False,
+        req.tempo_mode,
     )
     return {"job_id": job_id, "song_id": song_id, "job": job}
 
@@ -331,9 +337,11 @@ async def api_upload_job(
     file: UploadFile = File(...),
     engine: str = Form("demucs"),
     beats_per_bar: int = Form(4),
+    tempo_mode: str = Form("auto"),
 ):
     if engine not in ("demucs", "dsp"):
         engine = "demucs"
+    t_mode = "ballad" if tempo_mode == "ballad" else "auto"
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="檔案超過 95 MB 上限")
@@ -362,6 +370,9 @@ async def api_upload_job(
         max(2, min(12, int(beats_per_bar))),
         stem_title,
         saved_path,
+        False,
+        False,
+        t_mode,
     )
     return {"job_id": job_id, "song_id": song_id, "job": job}
 
@@ -398,6 +409,7 @@ def api_reanalyse_song(song_id: str, req: ReanalyseRequest):
         None,
         req.preserve_edits,
         meter_changed,
+        req.tempo_mode,
     )
     return {"job_id": job_id, "song_id": song_id, "job": job}
 

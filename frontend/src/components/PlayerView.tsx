@@ -189,6 +189,7 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     targetMeter?: number;
     hasEdits: boolean;
   } | null>(null);
+  const [retransTempoMode, setRetransTempoMode] = useState<'auto' | 'ballad'>('auto');
   const [retransJob, setRetransJob] = useState<JobStatus | null>(null);
   const [mergeNotice, setMergeNotice] = useState<MergeReport | null>(null);
 
@@ -682,7 +683,13 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
           await reloadScore();
         }
       } else {
-        const res = await api.reanalyseSong(song.song_id, 'demucs', songMeta.beats_per_bar, preserveEdits);
+        const res = await api.reanalyseSong(
+          song.song_id,
+          'demucs',
+          songMeta.beats_per_bar,
+          preserveEdits,
+          retransTempoMode,
+        );
         setRetransJob(res.job);
       }
     } catch (e) {
@@ -692,6 +699,7 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
 
   const requestWholeSongMeterChange = (nextBpb: number) => {
     const hasEdits = (songMeta.edited_measures?.length ?? 0) > 0;
+    setRetransTempoMode('auto');
     setRetransModal({
       title: `將整首拍號改為 ${nextBpb}/${[6, 7, 12].includes(nextBpb) ? 8 : 4}`,
       message: hasEdits
@@ -704,11 +712,12 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
 
   const requestNewVersionUpgrade = () => {
     const hasEdits = (songMeta.edited_measures?.length ?? 0) > 0;
+    setRetransTempoMode('auto');
     setRetransModal({
       title: '更新為新版神經網路辨識',
       message: hasEdits
         ? `此歌曲已有 ${songMeta.edited_measures?.length} 個手動編輯過的小節。更新為新版辨識時，要保留這些小節的修改還是清除全部修改？`
-        : '將使用最新版神經網路（Demucs + Beat This! + ADTOF-pytorch）重新辨識此歌曲的鼓譜。',
+        : '將使用最新版神經網路（含自動中段 2/4 轉拍偵測、慢歌拍速校正與乾淨 8 分 Hi-Hat）重新辨識此歌曲的鼓譜。',
       hasEdits,
     });
   };
@@ -1668,6 +1677,19 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
               </button>
             </div>
             <p className="modal-desc">{retransModal.message}</p>
+            {retransModal.targetMeter === undefined && (
+              <label className="field-row">
+                <span>拍速偵測模式</span>
+                <select
+                  className="inline-select"
+                  value={retransTempoMode}
+                  onChange={(e) => setRetransTempoMode(e.target.value as 'auto' | 'ballad')}
+                >
+                  <option value="auto">一般自動（自動校正慢歌倍頻）</option>
+                  <option value="ballad">慢歌抒情（優先 55–95 BPM）</option>
+                </select>
+              </label>
+            )}
             <div className="modal-actions">
               {retransModal.hasEdits ? (
                 <>

@@ -58,11 +58,16 @@ export const api = {
       body: JSON.stringify({ order }),
     }),
 
-  createYoutubeJob: (url: string, engine: EngineId, beats_per_bar = 4) =>
+  createYoutubeJob: (
+    url: string,
+    engine: EngineId,
+    beats_per_bar = 4,
+    tempo_mode: 'auto' | 'ballad' = 'auto',
+  ) =>
     jsonFetch<{ job_id: string; song_id: string; job: JobStatus }>('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, engine, beats_per_bar }),
+      body: JSON.stringify({ url, engine, beats_per_bar, tempo_mode }),
     }),
 
   uploadAudioJob: (
@@ -70,6 +75,7 @@ export const api = {
     engine: EngineId,
     beats_per_bar = 4,
     onProgress?: (pct: number) => void,
+    tempo_mode: 'auto' | 'ballad' = 'auto',
   ): Promise<{ job_id: string; song_id: string; job: JobStatus }> =>
     new Promise((resolve, reject) => {
       if (file.size > 95 * 1024 * 1024) {
@@ -80,6 +86,7 @@ export const api = {
       fd.append('file', file);
       fd.append('engine', engine);
       fd.append('beats_per_bar', String(beats_per_bar));
+      fd.append('tempo_mode', tempo_mode);
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/jobs/upload');
@@ -113,6 +120,7 @@ export const api = {
     engine: EngineId,
     beats_per_bar?: number,
     preserve_edits = false,
+    tempo_mode: 'auto' | 'ballad' = 'auto',
   ) =>
     jsonFetch<{ job_id: string; song_id: string; job: JobStatus }>(
       `/api/songs/${encodeURIComponent(songId)}/reanalyse`,
@@ -122,6 +130,7 @@ export const api = {
         body: JSON.stringify({
           engine,
           preserve_edits,
+          tempo_mode,
           ...(beats_per_bar ? { beats_per_bar } : {}),
         }),
       },

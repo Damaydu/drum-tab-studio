@@ -8,6 +8,7 @@ class YoutubeJobRequest(BaseModel):
     url: str
     engine: Literal["demucs", "dsp"] = "demucs"
     beats_per_bar: int = Field(default=4, ge=2, le=12)
+    tempo_mode: Literal["auto", "ballad"] = "auto"
     title: str | None = None
 
 
@@ -22,6 +23,7 @@ class SongOrderRequest(BaseModel):
 class ReanalyseRequest(BaseModel):
     engine: Literal["demucs", "dsp"] = "demucs"
     beats_per_bar: int | None = Field(default=None, ge=2, le=12)
+    tempo_mode: Literal["auto", "ballad"] = "auto"
     preserve_edits: bool = False
 
 

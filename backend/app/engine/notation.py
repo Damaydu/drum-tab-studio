@@ -81,18 +81,30 @@ def _split_duration_to_segments(dur: int) -> list[tuple[int, str, int, tuple[int
     return out
 
 
-def _split_rest_at_beats(start_tick: int, end_tick: int, group_ticks: int) -> list[tuple[int, int, str, int, tuple[int, int] | None]]:
-    """Split a rest cleanly along beat boundaries for readable MuseScore drum notation."""
+def _split_rest_at_beats(
+    start_tick: int,
+    end_tick: int,
+    group_ticks: int,
+) -> list[tuple[int, int, str, int, tuple[int, int] | None]]:
+    """Split rests strictly at beat boundaries (MuseScore / DrumSync drumset standard).
+
+    Never emits floating half-rests inside active drum bars (which collide with kicks/snares);
+    instead emits crisp quarter rests per empty beat, and splits 18-tick sub-beat rests cleanly
+    into eighth + 16th rests (matching target notation like `𝄾 𝄿 𝅘𝅥𝅮`).
+    """
     out: list[tuple[int, int, str, int, tuple[int, int] | None]] = []
     cur = start_tick
     while cur < end_tick:
         next_boundary = ((cur // group_ticks) + 1) * group_ticks
-        # Allow whole/half rests when aligned on bar or half-bar boundaries
-        if cur % (group_ticks * 2) == 0 and end_tick - cur >= group_ticks * 2:
-            seg_end = min(end_tick, cur + group_ticks * 4 if cur == 0 and end_tick - cur >= group_ticks * 4 else cur + group_ticks * 2)
-        else:
-            seg_end = min(end_tick, next_boundary)
-        for t_seg, ntype, dots, tmod in _split_duration_to_segments(seg_end - cur):
+        seg_end = min(end_tick, next_boundary)
+        span = seg_end - cur
+        if span == 18:
+            # Clean drummer sight-reading: 8th rest + 16th rest rather than dotted-8th rest
+            out.append((cur, 12, "eighth", 0, None))
+            out.append((cur + 12, 6, "16th", 0, None))
+            cur = seg_end
+            continue
+        for t_seg, ntype, dots, tmod in _split_duration_to_segments(span):
             out.append((cur, t_seg, ntype, dots, tmod))
             cur += t_seg
     return out
@@ -379,6 +391,7 @@ def generate_musicxml(
             else:
                 v1_by_tick[tick].append(n)
 
+        has_both_voices = bool(v1_by_tick and v2_by_tick)
         _write_voice_to_measure(
             m_el,
             v1_by_tick,
@@ -387,6 +400,7 @@ def generate_musicxml(
             voice_id="1",
             stem="up",
             directions=dir_by_measure.get(m_num, []),
+            dual_voice=has_both_voices,
         )
         if v2_by_tick:
             backup = ET.SubElement(m_el, "backup")
@@ -399,6 +413,7 @@ def generate_musicxml(
                 voice_id="2",
                 stem="down",
                 directions=[],
+                dual_voice=has_both_voices,
             )
 
     xml_body = ET.tostring(score, encoding="unicode")
@@ -418,6 +433,7 @@ def _write_voice_to_measure(
     voice_id: str,
     stem: str,
     directions: list[tuple[int, str, str]],
+    dual_voice: bool = False,
 ) -> None:
     events: list[_VoiceEvent] = []
 
@@ -435,10 +451,8 @@ def _write_voice_to_measure(
                 cursor = tick
 
             next_tick = ticks_sorted[idx + 1] if idx + 1 < len(ticks_sorted) else bar_ticks
-            # Cap percussion note duration to the next beat boundary (or max 1 quarter note) for clean beaming
             beat_end = ((tick // group_ticks) + 1) * group_ticks
             avail = max(1, next_tick - tick)
-            # Keep quarter notes cleanly when starting on a beat, otherwise cap at beat boundary
             if tick % group_ticks == 0:
                 note_dur = min(avail, group_ticks)
             else:
@@ -477,7 +491,7 @@ def _write_voice_to_measure(
             _append_direction_event(m_el, dk, dv)
 
         if ev.kind == "rest":
-            _append_rest(m_el, ev.ticks, ev.ntype, ev.dots, ev.tmod, voice_id)
+            _append_rest(m_el, ev.ticks, ev.ntype, ev.dots, ev.tmod, voice_id, dual_voice=dual_voice)
         else:
             for n in ev.notes:
                 if n.get("flam"):
@@ -500,7 +514,6 @@ def _write_voice_to_measure(
                     tuplet_mark=ev.tuplet_mark if ci == 0 else None,
                 )
 
-    # Emit any remaining end-of-measure wedge stops
     for _tk, dk, dv in pending_dirs:
         _append_direction_event(m_el, dk, dv)
 
@@ -512,9 +525,17 @@ def _append_rest(
     dots: int,
     tmod: tuple[int, int] | None,
     voice_id: str,
+    dual_voice: bool = False,
 ) -> None:
     note_el = ET.SubElement(m_el, "note")
-    ET.SubElement(note_el, "rest")
+    rest_el = ET.SubElement(note_el, "rest")
+    if dual_voice:
+        if voice_id == "1":
+            ET.SubElement(rest_el, "display-step").text = "E"
+            ET.SubElement(rest_el, "display-octave").text = "5"
+        else:
+            ET.SubElement(rest_el, "display-step").text = "D"
+            ET.SubElement(rest_el, "display-octave").text = "4"
     ET.SubElement(note_el, "duration").text = str(ticks)
     ET.SubElement(note_el, "voice").text = voice_id
     ET.SubElement(note_el, "type").text = ntype

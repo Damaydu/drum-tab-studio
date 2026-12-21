@@ -56,6 +56,8 @@ export function LibraryView({
   const [ytUrl, setYtUrl] = useState('');
   const [engine, setEngine] = useState<EngineId>('demucs');
   const [beatsPerBar, setBeatsPerBar] = useState<number>(4);
+  const [tempoMode, setTempoMode] = useState<'auto' | 'ballad'>('auto');
+  const [retransTempoMode, setRetransTempoMode] = useState<'auto' | 'ballad'>('auto');
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -119,7 +121,7 @@ export function LibraryView({
     if (!ytUrl.trim()) return;
     setError(null);
     try {
-      const res = await api.createYoutubeJob(ytUrl.trim(), engine, beatsPerBar);
+      const res = await api.createYoutubeJob(ytUrl.trim(), engine, beatsPerBar, tempoMode);
       setActiveJob(res.job);
       setYtUrl('');
     } catch (err) {
@@ -131,7 +133,7 @@ export function LibraryView({
     setError(null);
     setUploadPct(1);
     try {
-      const res = await api.uploadAudioJob(file, engine, beatsPerBar, (p) => setUploadPct(p));
+      const res = await api.uploadAudioJob(file, engine, beatsPerBar, (p) => setUploadPct(p), tempoMode);
       setUploadPct(null);
       setActiveJob(res.job);
     } catch (err) {
@@ -182,19 +184,20 @@ export function LibraryView({
 
   const requestReanalyse = (song: Song, targetEngine: EngineId, reason: 'retrans' | 'upgrade') => {
     setOpenMenuId(null);
-    const hasEdits = (song.edited_measures?.length ?? 0) > 0;
-    if (hasEdits || reason === 'upgrade') {
-      setRetransTarget({ song, targetEngine, reason });
-    } else {
-      void executeReanalyse(song, targetEngine, false);
-    }
+    setRetransTempoMode('auto');
+    setRetransTarget({ song, targetEngine, reason });
   };
 
-  const executeReanalyse = async (song: Song, targetEngine: EngineId, preserveEdits: boolean) => {
+  const executeReanalyse = async (
+    song: Song,
+    targetEngine: EngineId,
+    preserveEdits: boolean,
+    tMode: 'auto' | 'ballad',
+  ) => {
     setRetransTarget(null);
     setError(null);
     try {
-      const res = await api.reanalyseSong(song.song_id, targetEngine, song.beats_per_bar, preserveEdits);
+      const res = await api.reanalyseSong(song.song_id, targetEngine, song.beats_per_bar, preserveEdits, tMode);
       setActiveJob(res.job);
     } catch (err) {
       setError(err instanceof Error ? err.message : '無法重新轉譜');
@@ -401,6 +404,16 @@ export function LibraryView({
                   <option value={5}>5/4 拍</option>
                   <option value={7}>7/8 拍</option>
                   <option value={12}>12/8 拍</option>
+                </select>
+                <select
+                  className="meter-select"
+                  value={tempoMode}
+                  onChange={(e) => setTempoMode(e.target.value as 'auto' | 'ballad')}
+                  aria-label="拍速模式"
+                  title="慢歌抒情會優先鎖定 55–95 BPM，避免被誤判為 2 倍速"
+                >
+                  <option value="auto">拍速：一般自動</option>
+                  <option value="ballad">慢歌抒情 (55–95 BPM)</option>
                 </select>
                 <button
                   type="submit"
@@ -627,7 +640,7 @@ export function LibraryView({
         </main>
       </div>
 
-      {/* Re-transcribe / Upgrade Confirmation Modal (asks keep vs clear edits) */}
+      {/* Re-transcribe / Upgrade Confirmation Modal (asks keep vs clear edits + tempo mode) */}
       {retransTarget && (
         <div className="modal-backdrop" onClick={() => setRetransTarget(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
@@ -642,8 +655,19 @@ export function LibraryView({
             <p className="modal-desc">
               {(retransTarget.song.edited_measures?.length ?? 0) > 0
                 ? `「${retransTarget.song.title}」共有 ${retransTarget.song.edited_measures?.length} 個手動編輯小節。重新轉譜時要保留這些手動修改（自動合併並回報衝突），還是清除原本修改？`
-                : `確定要使用新版辨識重新轉譜「${retransTarget.song.title}」嗎？`}
+                : `使用新版辨識（含自動中段 2/4 轉拍偵測與乾淨 8 分 Hi-Hat）重新轉譜「${retransTarget.song.title}」。`}
             </p>
+            <label className="field-row">
+              <span>拍速偵測模式</span>
+              <select
+                className="inline-select"
+                value={retransTempoMode}
+                onChange={(e) => setRetransTempoMode(e.target.value as 'auto' | 'ballad')}
+              >
+                <option value="auto">一般自動（自動校正慢歌倍頻）</option>
+                <option value="ballad">慢歌抒情（優先 55–95 BPM）</option>
+              </select>
+            </label>
             <div className="modal-actions">
               {(retransTarget.song.edited_measures?.length ?? 0) > 0 ? (
                 <>
@@ -651,7 +675,12 @@ export function LibraryView({
                     type="button"
                     className="btn-teal-sm"
                     onClick={() =>
-                      void executeReanalyse(retransTarget.song, retransTarget.targetEngine, true)
+                      void executeReanalyse(
+                        retransTarget.song,
+                        retransTarget.targetEngine,
+                        true,
+                        retransTempoMode,
+                      )
                     }
                   >
                     保留手動編輯的小節
@@ -660,7 +689,12 @@ export function LibraryView({
                     type="button"
                     className="btn-outline"
                     onClick={() =>
-                      void executeReanalyse(retransTarget.song, retransTarget.targetEngine, false)
+                      void executeReanalyse(
+                        retransTarget.song,
+                        retransTarget.targetEngine,
+                        false,
+                        retransTempoMode,
+                      )
                     }
                   >
                     清除修改、全部重轉
@@ -671,7 +705,12 @@ export function LibraryView({
                   type="button"
                   className="btn-teal-sm"
                   onClick={() =>
-                    void executeReanalyse(retransTarget.song, retransTarget.targetEngine, false)
+                    void executeReanalyse(
+                      retransTarget.song,
+                      retransTarget.targetEngine,
+                      false,
+                      retransTempoMode,
+                    )
                   }
                 >
                   開始更新轉譜
