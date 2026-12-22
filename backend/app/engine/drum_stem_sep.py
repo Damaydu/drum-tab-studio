@@ -114,6 +114,12 @@ class DrumSubStems:
     def attack_rms(self, stem_name: str, t_s: float, atk_s: float = 0.035) -> float:
         return self.window_rms(stem_name, t_s - 0.004, t_s + atk_s)
 
+    def transient_delta(self, stem_name: str, t_s: float, atk_s: float = 0.032) -> float:
+        """Positive energy rise at `t_s` above the preceding 40ms tail (ignores decaying wash)."""
+        pre = self.window_rms(stem_name, t_s - 0.048, t_s - 0.008)
+        atk = self.window_rms(stem_name, t_s - 0.003, t_s + atk_s)
+        return max(0.0, atk - pre)
+
     def tail_rms(self, stem_name: str, t_s: float, t0: float = 0.095, t1: float = 0.200) -> float:
         return self.window_rms(stem_name, t_s + t0, t_s + t1)
 

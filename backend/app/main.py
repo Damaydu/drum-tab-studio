@@ -579,6 +579,36 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
                         touched_measures.append(mi)
             continue
 
+        if op.op == "confirm_auto_filled":
+            targets = (
+                [op.measure_index]
+                if op.measure_index is not None and op.measure_index in measures_by_idx
+                else list(measures_by_idx.keys())
+            )
+            for mi in targets:
+                changed = False
+                for n in measures_by_idx[mi].get("notes") or []:
+                    if n.get("auto_filled"):
+                        n["auto_filled"] = False
+                        changed = True
+                if changed:
+                    touched_measures.append(mi)
+            continue
+
+        if op.op == "clear_auto_filled":
+            targets = (
+                [op.measure_index]
+                if op.measure_index is not None and op.measure_index in measures_by_idx
+                else list(measures_by_idx.keys())
+            )
+            for mi in targets:
+                old_notes = measures_by_idx[mi].get("notes") or []
+                kept = [n for n in old_notes if not n.get("auto_filled")]
+                if len(kept) != len(old_notes):
+                    measures_by_idx[mi]["notes"] = kept
+                    touched_measures.append(mi)
+            continue
+
         if op.measure_index is None or op.measure_index not in measures_by_idx:
             continue
         m = measures_by_idx[op.measure_index]
@@ -670,6 +700,7 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
                     "accent": eff_accent,
                     "roll": eff_roll,
                     "drag": eff_drag,
+                    "auto_filled": False,
                     "quantized_position": {
                         "beat": eff_beat,
                         "subdivision": eff_sub,

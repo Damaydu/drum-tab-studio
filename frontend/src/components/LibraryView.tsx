@@ -234,7 +234,7 @@ export function LibraryView({
         <div className="brand">
           <Disc3 className="brand-icon" size={22} />
           <h1>DrumSync Studio</h1>
-          <span className="env-pill">MuseScore 標準 · 本機版</span>
+          <span className="env-pill">MuseScore 標準 · :8001 主動補 Hi-Hat</span>
         </div>
 
         <div className="topbar-right">

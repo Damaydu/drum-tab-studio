@@ -14,7 +14,7 @@ _ENV_DATA_DIR = os.environ.get("DRUMSYNC_DATA_DIR", "").strip()
 DATA_DIR = (
     (Path(_ENV_DATA_DIR) if Path(_ENV_DATA_DIR).is_absolute() else (_ROOT_DIR / _ENV_DATA_DIR))
     if _ENV_DATA_DIR
-    else (_ROOT_DIR / "data")
+    else (_ROOT_DIR / "data_8001")
 )
 SONGS_DIR = DATA_DIR / "songs"
 DB_PATH = DATA_DIR / "drumsync.db"

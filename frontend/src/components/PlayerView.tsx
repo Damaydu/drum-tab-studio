@@ -1185,6 +1185,17 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
                 swing={variant === 'simple' ? 'off' : songMeta.swing}
                 simpleMode={variant === 'simple'}
                 onResetSimple={variant === 'simple' ? handleResetSimplified : undefined}
+                onConfirmAutoFilled={async (mIdx) => {
+                  await handleEditOps([
+                    {
+                      op: 'confirm_auto_filled',
+                      ...(mIdx !== undefined ? { measure_index: mIdx } : {}),
+                    },
+                  ]);
+                }}
+                onClearAutoFilled={async (mIdx) => {
+                  await handleEditOps([{ op: 'clear_auto_filled', measure_index: mIdx }]);
+                }}
                 canUndo={undoStack.length > 0}
                 canRedo={redoStack.length > 0}
                 onUndo={handleUndo}

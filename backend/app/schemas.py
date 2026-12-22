@@ -28,7 +28,16 @@ class ReanalyseRequest(BaseModel):
 
 
 class EditNoteOp(BaseModel):
-    op: Literal["set", "delete", "clear_measure", "hide_measures", "unhide_measures", "replace_measure"]
+    op: Literal[
+        "set",
+        "delete",
+        "clear_measure",
+        "hide_measures",
+        "unhide_measures",
+        "replace_measure",
+        "confirm_auto_filled",
+        "clear_auto_filled",
+    ]
     measure_index: int | None = None
     measure_indices: list[int] | None = None
     beat: int | None = None

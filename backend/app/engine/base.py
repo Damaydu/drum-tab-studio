@@ -8,7 +8,7 @@ from typing import Callable
 ProgressCallback = Callable[[int, str], None]
 
 # Bump this whenever the neural transcription pipeline improves so older songs show "有新版辨識"
-CURRENT_TRANSCRIBER_VERSION = "v3.0-drumsep-groove"
+CURRENT_TRANSCRIBER_VERSION = "v3.1-auto-hihat"
 
 # 15 MuseScore / DrumSync standard drum classes (11 core + 4 extra via "+ 鼓件")
 DRUM_CLASSES = [

@@ -255,10 +255,14 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
 
         measures_out = self._quantize_hits_to_measures(raw_hits, grid.measures, grid.beats_per_bar)
 
-        # Stage 4: Balanced Drummer Mode groove ostinato, fill zone, tom contour & crash reinforcement
+        # Stage 4: Proactive Auto-Fill Hi-Hat + Fill Zone Grammar (v3.1-auto-hihat)
         if used_adtof or sub_stems is not None:
             measures_out = apply_drummer_groove_and_fill_grammar(
-                measures_out, adtof_pred=adtof_pred, sub_stems=sub_stems, fps=100
+                measures_out,
+                adtof_pred=adtof_pred,
+                sub_stems=sub_stems,
+                fps=100,
+                proactive_ostinato=True,
             )
 
         if used_adtof and sub_stems is not None:
@@ -626,13 +630,26 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
             if sub_stems is not None:
                 e_crash = sub_stems.attack_rms("crash", t)
                 e_ride = sub_stems.attack_rms("ride", t)
+                d_crash = sub_stems.transient_delta("crash", t)
+                d_ride = sub_stems.transient_delta("ride", t)
             else:
                 e_crash = 0.0
                 e_ride = 0.0
+                d_crash = 0.0
+                d_ride = 0.0
 
-            if sub_stems is not None and e_crash > e_ride * 1.15:
+            is_sub_crash = sub_stems is not None and (
+                (d_crash > d_ride * 1.25 and d_crash >= 0.015)
+                or (e_crash > e_ride * 1.35 and d_crash >= 0.010)
+            )
+            is_sub_ride = sub_stems is not None and not is_sub_crash and (
+                (d_ride > d_crash * 1.15 and d_ride >= 0.006)
+                or (e_ride > e_crash * 1.15)
+            )
+
+            if is_sub_crash:
                 cls = "cymbal"
-            elif sub_stems is not None and e_ride > e_crash * 1.15:
+            elif is_sub_ride:
                 r_feat = self._extract_hit_features(y_ride_src, y_ride_high, sr, t)
                 r_bell_ratio = r_feat["bell_energy"] / (r_feat["high_energy"] + 1e-9)
                 if (

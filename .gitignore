@@ -5,5 +5,6 @@ backend/app/engine/__pycache__/
 frontend/node_modules/
 frontend/dist/
 data/
+data_*/
 *.pyc
 .DS_Store

@@ -143,16 +143,30 @@ def _classify_bar_ostinatos(measures: list[dict], sections: list[tuple[int, int]
         else:
             raw_labels[i] = "sparse"
 
-    # Section-level neighborhood smoothing (inherit 8th_hihat/8th_ride only when backbone + neighbors agree)
+    # Section-level neighborhood & section-wide groove inheritance
     labels = list(raw_labels)
     for sec_s, sec_e in sections:
+        sec_bars = [k for k in range(sec_s, sec_e + 1) if raw_labels[k] != "rest"]
+        sec_groove_counts = Counter(
+            raw_labels[k] for k in sec_bars if raw_labels[k] in ("8th_hihat", "16th_hihat", "8th_ride")
+        )
+        sec_dom_lbl, sec_dom_cnt = sec_groove_counts.most_common(1)[0] if sec_groove_counts else ("", 0)
+        sec_has_strong_8th = (
+            bool(sec_bars)
+            and sec_dom_lbl in ("8th_hihat", "16th_hihat", "8th_ride")
+            and (sec_dom_cnt >= 2 and (sec_dom_cnt / float(len(sec_bars))) >= 0.40)
+        )
+
         for i in range(sec_s, sec_e + 1):
             if raw_labels[i] != "sparse":
                 continue
             notes = measures[i].get("notes") or []
             has_backbone = any(n["drum_class"] in (FOOT_CLASSES | SNARE_CLASSES) for n in notes)
             has_cymbal_ref = any(n["drum_class"] in (HH_CLASSES | RIDE_CLASSES | CRASH_CLASSES) for n in notes)
-            if not (has_backbone and has_cymbal_ref):
+            snare_or_kick_cnt = sum(
+                1 for n in notes if n["drum_class"] in (FOOT_CLASSES | SNARE_CLASSES) and not n.get("ghost")
+            )
+            if not has_backbone:
                 continue
 
             neigh_votes: Counter[str] = Counter()
@@ -161,11 +175,18 @@ def _classify_bar_ostinatos(measures: list[dict], sections: list[tuple[int, int]
                     continue
                 if raw_labels[k] in ("8th_hihat", "16th_hihat", "8th_ride", "quarter_hihat"):
                     neigh_votes[raw_labels[k]] += 1
-            if not neigh_votes:
-                continue
-            best_lbl, count = neigh_votes.most_common(1)[0]
-            if count >= 2 and best_lbl in ("8th_hihat", "16th_hihat", "8th_ride"):
-                labels[i] = best_lbl
+
+            if neigh_votes:
+                best_lbl, count = neigh_votes.most_common(1)[0]
+                if count >= 2 and best_lbl in ("8th_hihat", "16th_hihat", "8th_ride") and (has_cymbal_ref or snare_or_kick_cnt >= 2):
+                    labels[i] = best_lbl
+                    continue
+
+            # In an established 8th-note section, inherit even heavily masked bars that keep a groove backbeat
+            if sec_has_strong_8th and snare_or_kick_cnt >= 2 and (
+                has_cymbal_ref or (i > sec_s and raw_labels[i - 1] == sec_dom_lbl)
+            ):
+                labels[i] = sec_dom_lbl
     return labels
 
 
@@ -375,8 +396,13 @@ def _complete_ostinato_slots(
     adtof_pred: np.ndarray | None,
     sub_stems: DrumSubStems | None,
     fps: int = 100,
+    proactive_ostinato: bool = True,
 ) -> None:
-    """Stage 3: Balanced evidence-guided completion of continuous 8th-note Hi-Hat/Ride grooves."""
+    """Stage 3: Proactive or evidence-guided completion of continuous 8th-note Hi-Hat/Ride grooves.
+
+    Every note synthesized by this stage is tagged with `auto_filled: True` so the right-side editor
+    can visually distinguish AI-filled hits with a soft dashed outline for one-click user confirmation.
+    """
     for i, m in enumerate(measures):
         lbl = ostinato_labels[i]
         if lbl not in ("8th_hihat", "16th_hihat", "8th_ride"):
@@ -461,57 +487,62 @@ def _complete_ostinato_slots(
             if prev_was_open and not has_snare_here and not has_kick_here and stem_ons < 0.10:
                 continue
 
-            if pos > 0:
-                lb, ls = all_slots[pos - 1]
-                prev_ok = (lb, ls) in occupied_right or _has_slot_class(notes, lb, ls, CRASH_CLASSES | target_classes)
+            if proactive_ostinato:
+                should_fill = True
             else:
-                prev_ok = prev_bar_last_ok
+                if pos > 0:
+                    lb, ls = all_slots[pos - 1]
+                    prev_ok = (lb, ls) in occupied_right or _has_slot_class(notes, lb, ls, CRASH_CLASSES | target_classes)
+                else:
+                    prev_ok = prev_bar_last_ok
 
-            if pos + 1 < len(all_slots):
-                rb, rs = all_slots[pos + 1]
-                next_ok = (rb, rs) in occupied_right or _has_slot_class(notes, rb, rs, CRASH_CLASSES | target_classes)
-            else:
-                next_ok = next_bar_first_ok
+                if pos + 1 < len(all_slots):
+                    rb, rs = all_slots[pos + 1]
+                    next_ok = (rb, rs) in occupied_right or _has_slot_class(notes, rb, rs, CRASH_CLASSES | target_classes)
+                else:
+                    next_ok = next_bar_first_ok
 
-            score = 0.0
-            if stem_e >= 0.014:
-                score += 0.45
-            elif stem_e >= 0.006:
-                score += 0.25
+                score = 0.0
+                if stem_e >= 0.014:
+                    score += 0.45
+                elif stem_e >= 0.006:
+                    score += 0.25
 
-            if stem_ons >= 0.12:
-                score += 0.30
-            elif stem_ons >= 0.05:
-                score += 0.15
+                if stem_ons >= 0.12:
+                    score += 0.30
+                elif stem_ons >= 0.05:
+                    score += 0.15
 
-            if adtof_act >= 0.08:
-                score += 0.45
-            elif adtof_act >= 0.035:
-                score += 0.28
-            elif adtof_act >= 0.015:
-                score += 0.14
+                if adtof_act >= 0.08:
+                    score += 0.45
+                elif adtof_act >= 0.035:
+                    score += 0.28
+                elif adtof_act >= 0.015:
+                    score += 0.14
 
-            if has_snare_here:
-                score += 0.35
-            if has_kick_here:
-                score += 0.15
+                if has_snare_here:
+                    score += 0.35
+                if has_kick_here:
+                    score += 0.15
 
-            if prev_ok and next_ok:
-                score += 0.30
-            elif prev_ok or next_ok:
-                score += 0.15
+                if prev_ok and next_ok:
+                    score += 0.30
+                elif prev_ok or next_ok:
+                    score += 0.15
 
-            if len(existing_slots) >= bpb:
-                score += 0.12
+                if len(existing_slots) >= bpb:
+                    score += 0.12
 
-            has_anchor = (
-                stem_e >= 0.006
-                or stem_ons >= 0.05
-                or adtof_act >= 0.015
-                or has_snare_here
-                or (prev_ok and next_ok and len(existing_slots) >= 4)
-            )
-            if score >= 0.55 and has_anchor:
+                has_anchor = (
+                    stem_e >= 0.006
+                    or stem_ons >= 0.05
+                    or adtof_act >= 0.015
+                    or has_snare_here
+                    or (prev_ok and next_ok and len(existing_slots) >= 4)
+                )
+                should_fill = score >= 0.55 and has_anchor
+
+            if should_fill:
                 notes.append(
                     {
                         "drum_class": target_cls,
@@ -522,6 +553,7 @@ def _complete_ostinato_slots(
                         "accent": False,
                         "roll": 0,
                         "drag": False,
+                        "auto_filled": True,
                         "quantized_position": {
                             "beat": beat,
                             "subdivision": sub,
@@ -633,14 +665,23 @@ def apply_drummer_groove_and_fill_grammar(
     adtof_pred: np.ndarray | None = None,
     sub_stems: DrumSubStems | None = None,
     fps: int = 100,
+    proactive_ostinato: bool = True,
 ) -> list[dict]:
-    """Run all 4 Balanced Drummer Mode grammar stages on quantized measures."""
+    """Run all 4 drummer groove & fill grammar stages on quantized measures."""
     if not measures:
         return measures
 
     sections = _split_active_sections(measures)
     ostinato_labels = _classify_bar_ostinatos(measures, sections)
     fill_beats = _detect_and_refine_fills(measures, sections, adtof_pred, sub_stems, fps=fps)
-    _complete_ostinato_slots(measures, ostinato_labels, fill_beats, adtof_pred, sub_stems, fps=fps)
+    _complete_ostinato_slots(
+        measures,
+        ostinato_labels,
+        fill_beats,
+        adtof_pred,
+        sub_stems,
+        fps=fps,
+        proactive_ostinato=proactive_ostinato,
+    )
     _enforce_physical_constraints(measures, ostinato_labels, sub_stems=sub_stems)
     return measures
