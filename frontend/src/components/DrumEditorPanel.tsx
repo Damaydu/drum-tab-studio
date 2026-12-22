@@ -49,6 +49,8 @@ interface Props {
   onSetDynamics: (dynamics: DynamicMark[]) => Promise<void>;
   onSetSwing: (swing: SwingMode) => Promise<void>;
   onSetLineBreaks: (breaks: number[]) => Promise<void>;
+  simpleMode?: boolean;
+  onResetSimple?: () => Promise<void>;
 }
 
 type ToolMode = 'normal' | 'accent' | 'ghost' | 'flam' | 'roll1' | 'roll2' | 'drag';
@@ -83,6 +85,11 @@ const VOICE_SWAP_GROUPS: Record<DrumClass, DrumClass[]> = {
   kick: ['kick', 'hihat_pedal'],
 };
 
+const SIMPLE_VOICE_SWAP_GROUPS: Partial<Record<DrumClass, DrumClass[]>> = {
+  hihat: ['hihat', 'hihat_open'],
+  hihat_open: ['hihat_open', 'hihat'],
+};
+
 export function DrumEditorPanel({
   syncMap,
   measureIndex,
@@ -104,6 +111,8 @@ export function DrumEditorPanel({
   onSetDynamics,
   onSetSwing,
   onSetLineBreaks,
+  simpleMode = false,
+  onResetSimple,
 }: Props) {
   const [tool, setTool] = useState<ToolMode>('normal');
   const [beatGridOverrides, setBeatGridOverrides] = useState<Record<string, GridChoice>>({});
@@ -143,8 +152,26 @@ export function DrumEditorPanel({
     setVoiceMenuRow(null);
   }, [annotations, measureIndex]);
 
+  useEffect(() => {
+    if (simpleMode) {
+      setTool('normal');
+      setExtraPickerOpen(false);
+      setVoiceMenuRow(null);
+      setRowVoiceMap((prev) => {
+        const next: Partial<Record<DrumClass, DrumClass>> = {};
+        if (prev.hihat === 'hihat' || prev.hihat === 'hihat_open') {
+          next.hihat = prev.hihat;
+        }
+        return next;
+      });
+    }
+  }, [simpleMode]);
+
   // Automatically reveal any extra row that already has notes in the current measure
   const visibleRows: DrumRowConfig[] = useMemo(() => {
+    if (simpleMode) {
+      return CORE_DRUM_ROWS;
+    }
     const presentExtras = new Set<DrumClass>(enabledExtras);
     if (measure) {
       for (const n of measure.notes) {
@@ -157,14 +184,17 @@ export function DrumEditorPanel({
       ...CORE_DRUM_ROWS,
       ...EXTRA_DRUM_ROWS.filter((r) => presentExtras.has(r.row)),
     ];
-  }, [enabledExtras, measure]);
+  }, [simpleMode, enabledExtras, measure]);
 
   if (!measure) return null;
 
-  const bpb = measure.beats_per_bar || syncMap.beats_per_bar || 4;
+  const bpb = simpleMode ? 4 : measure.beats_per_bar || syncMap.beats_per_bar || 4;
   const hasBreak = lineBreaks.includes(measureIndex);
 
   const getBeatSubType = (beat: number): { grid: GridChoice; subType: SubdivisionType } => {
+    if (simpleMode) {
+      return { grid: 'straight', subType: 'straight' };
+    }
     const key = `${measureIndex}:${beat}`;
     const ov = beatGridOverrides[key];
     if (ov && ov !== 'auto') {
@@ -185,6 +215,7 @@ export function DrumEditorPanel({
   };
 
   const cycleBeatGrid = (beat: number) => {
+    if (simpleMode) return;
     const key = `${measureIndex}:${beat}`;
     const cur = beatGridOverrides[key] ?? 'auto';
     const next = GRID_CYCLE[(GRID_CYCLE.indexOf(cur) + 1) % GRID_CYCLE.length];
@@ -405,19 +436,25 @@ export function DrumEditorPanel({
       {/* Top Toolbar: Measure Meter (top-left), Nav, Undo/Redo, Copy/Paste, Accent/Ghost, Hide/Restore */}
       <div className="editor-topbar">
         <div className="editor-topbar-left">
-          <select
-            className="meter-pill-select"
-            value={bpb}
-            onChange={(e) => void runBusy(() => onSetMeter(Number(e.target.value), measureIndex))}
-            title="修改此小節拍號"
-            aria-label="此小節拍號"
-          >
-            {METERS.map((m) => (
-              <option key={m} value={m}>
-                {m}/{[6, 7, 12].includes(m) ? 8 : 4}
-              </option>
-            ))}
-          </select>
+          {simpleMode ? (
+            <span className="meter-pill-static" title="簡化版固定為 4/4 拍">
+              4/4（簡化）
+            </span>
+          ) : (
+            <select
+              className="meter-pill-select"
+              value={bpb}
+              onChange={(e) => void runBusy(() => onSetMeter(Number(e.target.value), measureIndex))}
+              title="修改此小節拍號"
+              aria-label="此小節拍號"
+            >
+              {METERS.map((m) => (
+                <option key={m} value={m}>
+                  {m}/{[6, 7, 12].includes(m) ? 8 : 4}
+                </option>
+              ))}
+            </select>
+          )}
 
           <div className="editor-measure-nav">
             <button
@@ -497,42 +534,46 @@ export function DrumEditorPanel({
             <span>貼上</span>
           </button>
 
-          <span className="ed-divider" />
+          {!simpleMode && (
+            <>
+              <span className="ed-divider" />
 
-          <button
-            type="button"
-            className={`ed-tool-btn ${tool === 'accent' ? 'active' : ''}`}
-            onClick={() => setTool((t) => (t === 'accent' ? 'normal' : 'accent'))}
-            title="重音記號：啟用後點選音符加上或取消 >"
-          >
-            <strong>&gt;</strong>
-            <span>重音</span>
-          </button>
-          <button
-            type="button"
-            className={`ed-tool-btn ${tool === 'ghost' ? 'active' : ''}`}
-            onClick={() => setTool((t) => (t === 'ghost' ? 'normal' : 'ghost'))}
-            title="鬼音記號：啟用後點選音符加上或取消括號"
-          >
-            <strong>( )</strong>
-            <span>鬼音</span>
-          </button>
-          <button
-            type="button"
-            className={`ed-tool-btn ${tool === 'flam' ? 'active' : ''}`}
-            onClick={() => setTool((t) => (t === 'flam' ? 'normal' : 'flam'))}
-            title="Flam 裝飾音"
-          >
-            <span>Flam</span>
-          </button>
-          <button
-            type="button"
-            className={`ed-tool-btn ${tool === 'roll1' ? 'active' : ''}`}
-            onClick={() => setTool((t) => (t === 'roll1' ? 'normal' : 'roll1'))}
-            title="Roll 震音"
-          >
-            <span>Roll</span>
-          </button>
+              <button
+                type="button"
+                className={`ed-tool-btn ${tool === 'accent' ? 'active' : ''}`}
+                onClick={() => setTool((t) => (t === 'accent' ? 'normal' : 'accent'))}
+                title="重音記號：啟用後點選音符加上或取消 >"
+              >
+                <strong>&gt;</strong>
+                <span>重音</span>
+              </button>
+              <button
+                type="button"
+                className={`ed-tool-btn ${tool === 'ghost' ? 'active' : ''}`}
+                onClick={() => setTool((t) => (t === 'ghost' ? 'normal' : 'ghost'))}
+                title="鬼音記號：啟用後點選音符加上或取消括號"
+              >
+                <strong>( )</strong>
+                <span>鬼音</span>
+              </button>
+              <button
+                type="button"
+                className={`ed-tool-btn ${tool === 'flam' ? 'active' : ''}`}
+                onClick={() => setTool((t) => (t === 'flam' ? 'normal' : 'flam'))}
+                title="Flam 裝飾音"
+              >
+                <span>Flam</span>
+              </button>
+              <button
+                type="button"
+                className={`ed-tool-btn ${tool === 'roll1' ? 'active' : ''}`}
+                onClick={() => setTool((t) => (t === 'roll1' ? 'normal' : 'roll1'))}
+                title="Roll 震音"
+              >
+                <span>Roll</span>
+              </button>
+            </>
+          )}
 
           <span className="ed-divider" />
 
@@ -697,7 +738,7 @@ export function DrumEditorPanel({
           </div>
         </div>
 
-        {/* 2. "格線" Row (per beat: 16分 → 三連音 → 六連音 → 32分 → 自動) */}
+        {/* 2. "格線" Row (per beat: locked to 8分 in simpleMode) */}
         <div className="grid-meta-row subdivision-meta-row">
           <div className="row-head-label">格線</div>
           <div className="row-cells">
@@ -708,16 +749,25 @@ export function DrumEditorPanel({
                 <div
                   key={beat}
                   className="beat-meta-cell"
-                  style={{ flex: SUBDIVISION_DENOM[subType] }}
+                  style={{ flex: simpleMode ? 2 : SUBDIVISION_DENOM[subType] }}
                 >
-                  <button
-                    type="button"
-                    className={`meta-pill-btn ${grid !== 'auto' ? 'has-val' : ''}`}
-                    onClick={() => cycleBeatGrid(beat)}
-                    title="點擊依序切換：16分 → 三連音 → 六連音 → 32分 → 自動"
-                  >
-                    {grid === 'auto' ? GRID_LABEL[subType] : GRID_LABEL[grid]}
-                  </button>
+                  {simpleMode ? (
+                    <span
+                      className="meta-pill-static"
+                      title="簡化版固定為四分／八分音符（每拍 2 格）"
+                    >
+                      8分
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`meta-pill-btn ${grid !== 'auto' ? 'has-val' : ''}`}
+                      onClick={() => cycleBeatGrid(beat)}
+                      title="點擊依序切換：16分 → 三連音 → 六連音 → 32分 → 自動"
+                    >
+                      {grid === 'auto' ? GRID_LABEL[subType] : GRID_LABEL[grid]}
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -727,7 +777,9 @@ export function DrumEditorPanel({
         {/* 3. Drum Rows (Core 8 + enabled extra rows) */}
         {visibleRows.map((rowCfg) => {
           const activeCls = rowVoiceMap[rowCfg.row] ?? rowCfg.row;
-          const swapChoices = VOICE_SWAP_GROUPS[rowCfg.row] ?? [rowCfg.row];
+          const swapChoices = simpleMode
+            ? (SIMPLE_VOICE_SWAP_GROUPS[rowCfg.row] ?? [rowCfg.row])
+            : (VOICE_SWAP_GROUPS[rowCfg.row] ?? [rowCfg.row]);
           return (
             <div key={rowCfg.row} className={`grid-row group-${rowCfg.group}`}>
               <div className="row-head-cell">
@@ -740,7 +792,11 @@ export function DrumEditorPanel({
                       setVoiceMenuRow((prev) => (prev === rowCfg.row ? null : rowCfg.row));
                     }
                   }}
-                  title="點選左側鼓件名稱可試聽並切換其他鼓件"
+                  title={
+                    swapChoices.length > 1
+                      ? '點選左側鼓件名稱可試聽並切換鼓件'
+                      : '點選左側鼓件名稱可試聽'
+                  }
                 >
                   <span className="voice-short">{rowCfg.short}</span>
                   <span className="voice-label">{DRUM_VOICE_LABELS[activeCls]}</span>
@@ -771,10 +827,13 @@ export function DrumEditorPanel({
                 {Array.from({ length: bpb }, (_, bi) => {
                   const beat = bi + 1;
                   const { subType } = getBeatSubType(beat);
-                  const count = SUBDIVISION_DENOM[subType];
+                  const subs = simpleMode
+                    ? [0, 2]
+                    : Array.from({ length: SUBDIVISION_DENOM[subType] }, (_, i) => i);
+                  const count = subs.length;
                   return (
                     <div key={beat} className="beat-cells" style={{ flex: count }}>
-                      {Array.from({ length: count }, (_, sub) => {
+                      {subs.map((sub, posIdx) => {
                         const note = findNote(rowCfg.row, beat, sub, subType);
                         let badge = '';
                         if (note) {
@@ -802,7 +861,11 @@ export function DrumEditorPanel({
                               .filter(Boolean)
                               .join(' ')}
                             onClick={() => handleCellClick(rowCfg, beat, sub, subType)}
-                            title={`${DRUM_VOICE_LABELS[note?.drum_class ?? activeCls]} · 第${beat}拍 ${sub + 1}/${count}`}
+                            title={
+                              simpleMode
+                                ? `${DRUM_VOICE_LABELS[note?.drum_class ?? activeCls]} · 第${beat}拍${sub === 0 ? '正拍' : '反拍（&）'}`
+                                : `${DRUM_VOICE_LABELS[note?.drum_class ?? activeCls]} · 第${beat}拍 ${posIdx + 1}/${count}`
+                            }
                           >
                             {badge}
                           </button>
@@ -817,37 +880,39 @@ export function DrumEditorPanel({
         })}
       </div>
 
-      {/* Bottom Footer: "+ 鼓件" extra rows, "段落標記", Line Break icon, Swing */}
+      {/* Bottom Footer: "+ 鼓件" extra rows, "段落標記", Line Break icon, Swing / Reset Simple */}
       <div className="editor-footer">
         <div className="editor-footer-left">
-          <div className="extra-voice-wrap">
-            <button
-              type="button"
-              className={`ed-tool-btn ${extraPickerOpen ? 'active' : ''}`}
-              onClick={() => setExtraPickerOpen((v) => !v)}
-            >
-              <Plus size={14} />
-              <span>鼓件</span>
-            </button>
-            {extraPickerOpen && (
-              <div className="inline-popover extra-popover">
-                {EXTRA_DRUM_ROWS.map((er) => {
-                  const active = visibleRows.some((r) => r.row === er.row);
-                  return (
-                    <button
-                      key={er.row}
-                      type="button"
-                      className={`pop-opt ${active ? 'active' : ''}`}
-                      onClick={() => toggleExtraVoice(er.row)}
-                    >
-                      {active ? '✓ ' : '+ '}
-                      {er.label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          {!simpleMode && (
+            <div className="extra-voice-wrap">
+              <button
+                type="button"
+                className={`ed-tool-btn ${extraPickerOpen ? 'active' : ''}`}
+                onClick={() => setExtraPickerOpen((v) => !v)}
+              >
+                <Plus size={14} />
+                <span>鼓件</span>
+              </button>
+              {extraPickerOpen && (
+                <div className="inline-popover extra-popover">
+                  {EXTRA_DRUM_ROWS.map((er) => {
+                    const active = visibleRows.some((r) => r.row === er.row);
+                    return (
+                      <button
+                        key={er.row}
+                        type="button"
+                        className={`pop-opt ${active ? 'active' : ''}`}
+                        onClick={() => toggleExtraVoice(er.row)}
+                      >
+                        {active ? '✓ ' : '+ '}
+                        {er.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <label className="section-label-box">
             <span>段落標記</span>
@@ -869,18 +934,32 @@ export function DrumEditorPanel({
         </div>
 
         <div className="editor-footer-right">
-          <label className="swing-select-wrap">
-            <span>Swing</span>
-            <select
-              className="meter-pill-select"
-              value={swing}
-              onChange={(e) => void runBusy(() => onSetSwing(e.target.value as SwingMode))}
+          {simpleMode && onResetSimple && (
+            <button
+              type="button"
+              className="ed-tool-btn danger"
+              disabled={busy}
+              onClick={() => void runBusy(onResetSimple)}
+              title="從正常版重新產生簡化版，清除目前對簡化版的所有修改"
             >
-              <option value="off">直拍</option>
-              <option value="8th">8分</option>
-              <option value="16th">16分</option>
-            </select>
-          </label>
+              <span>重設簡化版</span>
+            </button>
+          )}
+
+          {!simpleMode && (
+            <label className="swing-select-wrap">
+              <span>Swing</span>
+              <select
+                className="meter-pill-select"
+                value={swing}
+                onChange={(e) => void runBusy(() => onSetSwing(e.target.value as SwingMode))}
+              >
+                <option value="off">直拍</option>
+                <option value="8th">8分</option>
+                <option value="16th">16分</option>
+              </select>
+            </label>
+          )}
 
           <button
             type="button"

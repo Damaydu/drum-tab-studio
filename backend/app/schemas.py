@@ -47,6 +47,11 @@ class EditNoteOp(BaseModel):
 class EditNotesRequest(BaseModel):
     ops: list[EditNoteOp]
     commit: bool = True
+    variant: Literal["normal", "simple"] = "normal"
+
+
+class SimplifyRequest(BaseModel):
+    force: bool = False
 
 
 class MeterRequest(BaseModel):
@@ -58,23 +63,28 @@ class MeterRequest(BaseModel):
 
 class BpmUpdateRequest(BaseModel):
     bpm: float = Field(ge=30.0, le=300.0)
+    variant: Literal["normal", "simple"] = "normal"
 
 
 class AnnotationRequest(BaseModel):
     measure_index: int = Field(ge=1)
     text: str = ""
+    variant: Literal["normal", "simple"] = "normal"
 
 
 class DynamicsRequest(BaseModel):
     dynamics: list[dict[str, Any]]
+    variant: Literal["normal", "simple"] = "normal"
 
 
 class SwingRequest(BaseModel):
     swing: Literal["off", "8th", "16th"]
+    variant: Literal["normal", "simple"] = "normal"
 
 
 class LineBreaksRequest(BaseModel):
     line_breaks: list[int]
+    variant: Literal["normal", "simple"] = "normal"
 
 
 class PlaylistCreateRequest(BaseModel):

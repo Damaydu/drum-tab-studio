@@ -20,6 +20,7 @@ export type SwingMode = 'off' | '8th' | '16th';
 export type ClickMode = 'quarter' | 'eighth' | 'upbeat';
 export type EngineId = 'demucs' | 'dsp';
 export type TempoMode = 'auto' | 'ballad';
+export type ScoreVariant = 'normal' | 'simple';
 
 export interface QuantizedPosition {
   beat: number;
@@ -56,6 +57,7 @@ export interface BpmPoint {
 
 export interface SyncMap {
   version?: number;
+  variant?: ScoreVariant;
   transcriber_version?: string;
   engine?: string;
   beat_tracker?: string;
@@ -68,6 +70,9 @@ export interface SyncMap {
   youtube_id?: string | null;
   bpm_curve: BpmPoint[];
   measures: MeasureData[];
+  annotations?: Record<string, string>;
+  dynamics?: DynamicMark[];
+  line_breaks?: number[];
 }
 
 export type DynamicKind = 'pp' | 'p' | 'mp' | 'mf' | 'f' | 'ff' | 'crescendo' | 'diminuendo' | 'stop';

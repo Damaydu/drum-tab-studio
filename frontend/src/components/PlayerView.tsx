@@ -17,6 +17,7 @@ import {
   RotateCcw,
   Settings,
   Sliders,
+  Sparkles,
   Sun,
   Video,
   VideoOff,
@@ -35,6 +36,7 @@ import type {
   JobStatus,
   LoopRange,
   MergeReport,
+  ScoreVariant,
   Song,
   SwingMode,
   SyncMap,
@@ -126,6 +128,13 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
   const [syncMap, setSyncMap] = useState<SyncMap | null>(null);
   const [musicXml, setMusicXml] = useState<string>('');
   const [songMeta, setSongMeta] = useState<Song>(song);
+  const [variant, setVariant] = useState<ScoreVariant>('normal');
+  const [simpleBusy, setSimpleBusy] = useState(false);
+  const [simpleMeta, setSimpleMeta] = useState<{
+    annotations: Record<string, string>;
+    dynamics: DynamicMark[];
+    line_breaks: number[];
+  } | null>(null);
   const [loading, setLoading] = useState<{ label: string; pct: number } | null>({
     label: '載入音軌與鼓譜…',
     pct: 10,
@@ -228,11 +237,14 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     const boot = async () => {
       try {
         setLoadErr(null);
+        setVariant('normal');
+        setSimpleMeta(null);
+        setSimpleBusy(false);
         // Load score metadata & MusicXML immediately so sheet music renders without waiting on audio decode
         const [freshSong, sm, xml] = await Promise.all([
           api.getSong(song.song_id),
-          api.syncMap(song.song_id),
-          api.musicXml(song.song_id),
+          api.syncMap(song.song_id, 'normal'),
+          api.musicXml(song.song_id, 'normal'),
         ]);
         if (cancelled) return;
         engine.setSyncMap(sm);
@@ -328,19 +340,30 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     return () => window.clearTimeout(timer);
   }, [song.song_id, syncMap, loading, currentMeasureNumber, currentTime, rate]);
 
-  const reloadScore = useCallback(async () => {
-    const [freshSong, sm, xml] = await Promise.all([
-      api.getSong(song.song_id),
-      api.syncMap(song.song_id),
-      api.musicXml(song.song_id),
-    ]);
-    setSongMeta(freshSong);
-    setSyncMap(sm);
-    setMusicXml(xml);
-    setBpmInput(String(Math.round(sm.bpm)));
-    engineRef.current?.setSyncMap(sm);
-    await onSongUpdated();
-  }, [song.song_id, onSongUpdated]);
+  const reloadScore = useCallback(
+    async (targetVariant?: ScoreVariant) => {
+      const v = targetVariant ?? variant;
+      const [freshSong, sm, xml] = await Promise.all([
+        api.getSong(song.song_id),
+        api.syncMap(song.song_id, v),
+        api.musicXml(song.song_id, v),
+      ]);
+      setSongMeta(freshSong);
+      setSyncMap(sm);
+      setMusicXml(xml);
+      setBpmInput(String(Math.round(sm.bpm)));
+      if (v === 'simple') {
+        setSimpleMeta({
+          annotations: sm.annotations ?? {},
+          dynamics: sm.dynamics ?? [],
+          line_breaks: sm.line_breaks ?? [],
+        });
+      }
+      engineRef.current?.setSyncMap(sm);
+      await onSongUpdated();
+    },
+    [song.song_id, variant, onSongUpdated],
+  );
 
   // Poll re-transcription job triggered from PlayerView ("有新版辨識" or whole-song meter change)
   useEffect(() => {
@@ -350,7 +373,9 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         const next = await api.jobStatus(retransJob.job_id);
         setRetransJob(next);
         if (next.status === 'completed') {
-          await reloadScore();
+          setVariant('normal');
+          setSimpleMeta(null);
+          await reloadScore('normal');
           if (next.result && (next.result.conflicts?.length || next.result.kept_measures?.length)) {
             setMergeNotice(next.result);
           }
@@ -418,6 +443,88 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     setAbStartMeasure(null);
     engineRef.current?.setLoop(null);
   }, []);
+
+  const handleToggleSimpleMode = useCallback(async () => {
+    if (simpleBusy) return;
+    const nextVariant: ScoreVariant = variant === 'simple' ? 'normal' : 'simple';
+    setSimpleBusy(true);
+    try {
+      if (nextVariant === 'simple') {
+        const res = await api.simplifySong(song.song_id, false);
+        const xml = await api.musicXml(song.song_id, 'simple');
+        setVariant('simple');
+        setSyncMap(res.sync_map);
+        setMusicXml(xml);
+        setBpmInput(String(Math.round(res.sync_map.bpm)));
+        setSimpleMeta({
+          annotations: res.annotations ?? res.sync_map.annotations ?? {},
+          dynamics: res.dynamics ?? res.sync_map.dynamics ?? [],
+          line_breaks: res.line_breaks ?? res.sync_map.line_breaks ?? [],
+        });
+        engineRef.current?.setSyncMap(res.sync_map);
+        setSelectedMeasure((prev) =>
+          Math.max(1, Math.min(res.sync_map.measures.length, prev)),
+        );
+      } else {
+        const [freshSong, sm, xml] = await Promise.all([
+          api.getSong(song.song_id),
+          api.syncMap(song.song_id, 'normal'),
+          api.musicXml(song.song_id, 'normal'),
+        ]);
+        setVariant('normal');
+        setSongMeta(freshSong);
+        setSyncMap(sm);
+        setMusicXml(xml);
+        setBpmInput(String(Math.round(sm.bpm)));
+        engineRef.current?.setSyncMap(sm);
+        setSelectedMeasure((prev) =>
+          Math.max(1, Math.min(sm.measures.length, prev)),
+        );
+      }
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedRange(null);
+      clearLoop();
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : '切換簡化版失敗');
+    } finally {
+      setSimpleBusy(false);
+    }
+  }, [simpleBusy, variant, song.song_id, clearLoop]);
+
+  const handleResetSimplified = useCallback(async () => {
+    if (
+      !window.confirm(
+        '確定要從正常版重新產生簡化版嗎？目前在簡化版上的所有手動修改、段落標記與換行都會被重設（正常版不受影響）。',
+      )
+    ) {
+      return;
+    }
+    setSimpleBusy(true);
+    try {
+      const res = await api.simplifySong(song.song_id, true);
+      const xml = await api.musicXml(song.song_id, 'simple');
+      setSyncMap(res.sync_map);
+      setMusicXml(xml);
+      setBpmInput(String(Math.round(res.sync_map.bpm)));
+      setSimpleMeta({
+        annotations: res.annotations ?? {},
+        dynamics: res.dynamics ?? [],
+        line_breaks: res.line_breaks ?? [],
+      });
+      engineRef.current?.setSyncMap(res.sync_map);
+      setSelectedMeasure((prev) =>
+        Math.max(1, Math.min(res.sync_map.measures.length, prev)),
+      );
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedRange(null);
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : '重設簡化版失敗');
+    } finally {
+      setSimpleBusy(false);
+    }
+  }, [song.song_id]);
 
   const handleToggleAbButton = () => {
     if (loop || abMode !== 'idle') {
@@ -503,11 +610,13 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
       setRedoStack((prev) => [...prev.slice(-29), { measureIndex: snap.measureIndex, notes: curClone }]);
     }
     setUndoStack((prev) => prev.slice(0, -1));
-    await api.editNotes(song.song_id, [
-      { op: 'replace_measure', measure_index: snap.measureIndex, notes: snap.notes },
-    ]);
-    await reloadScore();
-  }, [undoStack, syncMap, song.song_id, reloadScore]);
+    await api.editNotes(
+      song.song_id,
+      [{ op: 'replace_measure', measure_index: snap.measureIndex, notes: snap.notes }],
+      variant,
+    );
+    await reloadScore(variant);
+  }, [undoStack, syncMap, song.song_id, variant, reloadScore]);
 
   const handleRedo = useCallback(async () => {
     if (!redoStack.length || !syncMap) return;
@@ -521,11 +630,13 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
       setUndoStack((prev) => [...prev.slice(-29), { measureIndex: snap.measureIndex, notes: curClone }]);
     }
     setRedoStack((prev) => prev.slice(0, -1));
-    await api.editNotes(song.song_id, [
-      { op: 'replace_measure', measure_index: snap.measureIndex, notes: snap.notes },
-    ]);
-    await reloadScore();
-  }, [redoStack, syncMap, song.song_id, reloadScore]);
+    await api.editNotes(
+      song.song_id,
+      [{ op: 'replace_measure', measure_index: snap.measureIndex, notes: snap.notes }],
+      variant,
+    );
+    await reloadScore(variant);
+  }, [redoStack, syncMap, song.song_id, variant, reloadScore]);
 
   const handleEditOps = useCallback(
     async (ops: Record<string, unknown>[]) => {
@@ -533,11 +644,11 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         | number
         | undefined;
       if (firstMeasure !== undefined) pushUndoSnapshot(firstMeasure);
-      await api.editNotes(song.song_id, ops);
+      await api.editNotes(song.song_id, ops, variant);
       setSelectedRange(null);
-      await reloadScore();
+      await reloadScore(variant);
     },
-    [pushUndoSnapshot, song.song_id, reloadScore],
+    [pushUndoSnapshot, song.song_id, variant, reloadScore],
   );
 
   // Keyboard shortcuts
@@ -621,9 +732,11 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
   }, [musicXml, foldOpts]);
 
   // Two-step PDF download per spec: click 1 prepares, click 2 downloads
+  const exportTitle = variant === 'simple' ? `${songMeta.title} (簡化版)` : songMeta.title;
+
   const handlePdfButtonClick = async () => {
     if (pdfState === 'ready' && pdfBlob) {
-      triggerBlobDownload(pdfBlob, `${songMeta.title}.pdf`);
+      triggerBlobDownload(pdfBlob, `${exportTitle}.pdf`);
       return;
     }
     if (pdfState === 'preparing') return;
@@ -645,22 +758,22 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${songMeta.title}.musicxml`;
+    a.download = `${exportTitle}.musicxml`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExportMidi = () => {
     const a = document.createElement('a');
-    a.href = api.fileUrl(song.song_id, 'score.mid');
-    a.download = `${songMeta.title}.mid`;
+    a.href = api.fileUrl(song.song_id, variant === 'simple' ? 'score_simple.mid' : 'score.mid');
+    a.download = `${exportTitle}.mid`;
     a.click();
   };
 
   const applyBpm = async (val: number) => {
     const clamped = Math.max(30, Math.min(300, Math.round(val * 10) / 10));
-    await api.setBpm(song.song_id, clamped);
-    await reloadScore();
+    await api.setBpm(song.song_id, clamped, variant);
+    await reloadScore(variant);
   };
 
   const updateSyncOffset = (ms: number) => {
@@ -742,11 +855,12 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     >
       {/* Print-only Header */}
       <div className="print-only-header">
-        <h1>{songMeta.title}</h1>
+        <h1>{exportTitle}</h1>
         <p>
           BPM: {Math.round(syncMap?.bpm ?? songMeta.bpm)} · 拍號:{' '}
-          {syncMap?.beats_per_bar ?? songMeta.beats_per_bar}/
-          {[6, 7, 12].includes(syncMap?.beats_per_bar ?? songMeta.beats_per_bar) ? 8 : 4}
+          {variant === 'simple'
+            ? '4/4'
+            : `${syncMap?.beats_per_bar ?? songMeta.beats_per_bar}/${[6, 7, 12].includes(syncMap?.beats_per_bar ?? songMeta.beats_per_bar) ? 8 : 4}`}
         </p>
       </div>
 
@@ -761,6 +875,28 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
             <h1 className="player-title" title={songMeta.title}>
               {songMeta.title}
             </h1>
+            <button
+              type="button"
+              className={`simplify-toggle-btn ${variant === 'simple' ? 'is-active' : ''}`}
+              aria-pressed={variant === 'simple'}
+              aria-busy={simpleBusy}
+              disabled={simpleBusy || !syncMap}
+              onClick={() => void handleToggleSimpleMode()}
+              title={
+                variant === 'simple'
+                  ? '目前為獨立簡化版（固定 4/4、僅四分／八分音符），點一下切回正常版'
+                  : '產生／切換至獨立簡化版（固定 4/4、僅四分／八分音符、不影響原譜）'
+              }
+            >
+              <Sparkles size={13} aria-hidden="true" />
+              <span>
+                {simpleBusy
+                  ? '產生中…'
+                  : variant === 'simple'
+                    ? '簡化版 4/8分'
+                    : '一鍵簡化'}
+              </span>
+            </button>
           </div>
 
           <div className="player-head-right">
@@ -934,10 +1070,12 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
                 syncMap={syncMap}
                 measureIndex={selectedMeasure}
                 selectedRange={selectedRange}
-                annotations={songMeta.annotations}
-                dynamics={songMeta.dynamics}
-                lineBreaks={songMeta.line_breaks}
-                swing={songMeta.swing}
+                annotations={variant === 'simple' ? (simpleMeta?.annotations ?? {}) : songMeta.annotations}
+                dynamics={variant === 'simple' ? (simpleMeta?.dynamics ?? []) : songMeta.dynamics}
+                lineBreaks={variant === 'simple' ? (simpleMeta?.line_breaks ?? []) : songMeta.line_breaks}
+                swing={variant === 'simple' ? 'off' : songMeta.swing}
+                simpleMode={variant === 'simple'}
+                onResetSimple={variant === 'simple' ? handleResetSimplified : undefined}
                 canUndo={undoStack.length > 0}
                 canRedo={redoStack.length > 0}
                 onUndo={handleUndo}
@@ -950,24 +1088,46 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
                 onAudition={(cls, vel) => void engineRef.current?.auditionVoice(cls, vel)}
                 onEditOps={handleEditOps}
                 onSetMeter={async (bpb, mIdx) => {
+                  if (variant === 'simple') return;
                   await api.setMeter(song.song_id, bpb, mIdx);
-                  await reloadScore();
+                  await reloadScore('normal');
                 }}
                 onSetAnnotation={async (mIdx, text) => {
-                  await api.setAnnotation(song.song_id, mIdx, text);
-                  await reloadScore();
+                  const res = await api.setAnnotation(song.song_id, mIdx, text, variant);
+                  if (variant === 'simple') {
+                    setSimpleMeta((prev) => ({
+                      annotations: res.annotations,
+                      dynamics: prev?.dynamics ?? [],
+                      line_breaks: prev?.line_breaks ?? [],
+                    }));
+                  }
+                  await reloadScore(variant);
                 }}
                 onSetDynamics={async (dyns: DynamicMark[]) => {
-                  await api.setDynamics(song.song_id, dyns);
-                  await reloadScore();
+                  const res = await api.setDynamics(song.song_id, dyns, variant);
+                  if (variant === 'simple') {
+                    setSimpleMeta((prev) => ({
+                      annotations: prev?.annotations ?? {},
+                      dynamics: res.dynamics,
+                      line_breaks: prev?.line_breaks ?? [],
+                    }));
+                  }
+                  await reloadScore(variant);
                 }}
                 onSetSwing={async (sw: SwingMode) => {
-                  await api.setSwing(song.song_id, sw);
-                  await reloadScore();
+                  await api.setSwing(song.song_id, variant === 'simple' ? 'off' : sw, variant);
+                  await reloadScore(variant);
                 }}
                 onSetLineBreaks={async (br) => {
-                  await api.setLineBreaks(song.song_id, br);
-                  await reloadScore();
+                  const res = await api.setLineBreaks(song.song_id, br, variant);
+                  if (variant === 'simple') {
+                    setSimpleMeta((prev) => ({
+                      annotations: prev?.annotations ?? {},
+                      dynamics: prev?.dynamics ?? [],
+                      line_breaks: res.line_breaks,
+                    }));
+                  }
+                  await reloadScore(variant);
                 }}
               />
             )}
@@ -1037,17 +1197,23 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
                 <h3>拍號、拍速與節拍器</h3>
                 <label className="field-row">
                   <span>整首拍號</span>
-                  <select
-                    className="inline-select"
-                    value={syncMap?.beats_per_bar ?? 4}
-                    onChange={(e) => requestWholeSongMeterChange(Number(e.target.value))}
-                  >
-                    {[2, 3, 4, 5, 6, 7, 12].map((b) => (
-                      <option key={b} value={b}>
-                        {b}/{[6, 7, 12].includes(b) ? 8 : 4}
-                      </option>
-                    ))}
-                  </select>
+                  {variant === 'simple' ? (
+                    <span className="meter-pill-static" title="簡化版固定為 4/4 拍">
+                      4/4（簡化版固定）
+                    </span>
+                  ) : (
+                    <select
+                      className="inline-select"
+                      value={syncMap?.beats_per_bar ?? 4}
+                      onChange={(e) => requestWholeSongMeterChange(Number(e.target.value))}
+                    >
+                      {[2, 3, 4, 5, 6, 7, 12].map((b) => (
+                        <option key={b} value={b}>
+                          {b}/{[6, 7, 12].includes(b) ? 8 : 4}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </label>
                 <div className="field-row">
                   <span>BPM 校準</span>

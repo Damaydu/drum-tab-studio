@@ -18,6 +18,7 @@ from .engine.base import CURRENT_TRANSCRIBER_VERSION, DRUM_CLASSES, SUBDIVISION_
 from .engine.demo_generator import create_demo_song
 from .engine.notation import generate_midi_bytes, generate_musicxml
 from .engine.pipeline import get_engine_status, run_transcription_pipeline
+from .engine.simplifier import BEGINNER_CLASS_MAP, simplify_sync_map_to_44_eighth
 from .schemas import (
     AnnotationRequest,
     BpmUpdateRequest,
@@ -30,6 +31,7 @@ from .schemas import (
     PlaylistSongsRequest,
     ReanalyseRequest,
     RenameRequest,
+    SimplifyRequest,
     SongOrderRequest,
     SwingRequest,
     YoutubeJobRequest,
@@ -53,22 +55,60 @@ def _song_dir(song_id: str) -> Path:
     return db.SONGS_DIR / song_id
 
 
-def _load_sync_map(song_id: str) -> dict:
-    p = _song_dir(song_id) / "sync_map.json"
+def _sync_map_path(song_id: str, variant: str = "normal") -> Path:
+    name = "sync_map_simple.json" if variant == "simple" else "sync_map.json"
+    return _song_dir(song_id) / name
+
+
+def _musicxml_path(song_id: str, variant: str = "normal") -> Path:
+    name = "score_simple.musicxml" if variant == "simple" else "score.musicxml"
+    return _song_dir(song_id) / name
+
+
+def _midi_path(song_id: str, variant: str = "normal") -> Path:
+    name = "score_simple.mid" if variant == "simple" else "score.mid"
+    return _song_dir(song_id) / name
+
+
+def _clear_simple_files(song_id: str) -> None:
+    for p in (
+        _sync_map_path(song_id, "simple"),
+        _musicxml_path(song_id, "simple"),
+        _midi_path(song_id, "simple"),
+    ):
+        p.unlink(missing_ok=True)
+
+
+def _load_sync_map(song_id: str, variant: str = "normal") -> dict:
+    p = _sync_map_path(song_id, variant)
     if not p.exists():
-        raise HTTPException(status_code=404, detail="找不到 sync_map.json")
+        raise HTTPException(status_code=404, detail=f"找不到 {p.name}")
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _save_sync_map_and_regenerate(song_id: str, sync_map: dict) -> dict:
+def _save_sync_map_and_regenerate(song_id: str, sync_map: dict, variant: str = "normal") -> dict:
     song = db.get_song(song_id)
     if not song:
         raise HTTPException(status_code=404, detail="找不到這首歌")
-    sdir = _song_dir(song_id)
-    (sdir / "sync_map.json").write_text(
+
+    _sync_map_path(song_id, variant).write_text(
         json.dumps(sync_map, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+    if variant == "simple":
+        xml_str = generate_musicxml(
+            sync_map,
+            title=f"{song['title']} (簡化版)",
+            annotations=sync_map.get("annotations") or {},
+            dynamics=sync_map.get("dynamics") or [],
+            line_breaks=sync_map.get("line_breaks") or [],
+        )
+        _musicxml_path(song_id, "simple").write_text(xml_str, encoding="utf-8")
+        midi_bytes = generate_midi_bytes(sync_map, title=f"{song['title']} Simple")
+        _midi_path(song_id, "simple").write_bytes(midi_bytes)
+        return sync_map
+
     xml_str = generate_musicxml(
         sync_map,
         title=song["title"],
@@ -76,9 +116,9 @@ def _save_sync_map_and_regenerate(song_id: str, sync_map: dict) -> dict:
         dynamics=song["dynamics"],
         line_breaks=song["line_breaks"],
     )
-    (sdir / "score.musicxml").write_text(xml_str, encoding="utf-8")
+    _musicxml_path(song_id, "normal").write_text(xml_str, encoding="utf-8")
     midi_bytes = generate_midi_bytes(sync_map, title=song["title"])
-    (sdir / "score.mid").write_bytes(midi_bytes)
+    _midi_path(song_id, "normal").write_bytes(midi_bytes)
     db.update_song_field(
         song_id,
         bpm=float(sync_map.get("bpm", song["bpm"])),
@@ -165,6 +205,7 @@ def api_delete_cookies():
 def api_reset_demo():
     demo_id = "demo-funk-rock-116"
     sdir = _song_dir(demo_id)
+    _clear_simple_files(demo_id)
     info = create_demo_song(sdir)
     db.upsert_song(
         {
@@ -270,6 +311,8 @@ def _run_job_bg(
             line_breaks=(existing["line_breaks"] if existing else []),
             meter_changed=meter_changed,
         )
+        if not preserve_edits:
+            _clear_simple_files(song_id)
         db.upsert_song(
             {
                 "song_id": song_id,
@@ -426,6 +469,9 @@ def api_song_file(song_id: str, filename: str):
         "sync_map.json": "application/json",
         "score.musicxml": "application/vnd.recordare.musicxml+xml",
         "score.mid": "audio/midi",
+        "sync_map_simple.json": "application/json",
+        "score_simple.musicxml": "application/vnd.recordare.musicxml+xml",
+        "score_simple.mid": "audio/midi",
     }
     if filename not in allowed:
         raise HTTPException(status_code=404, detail="檔案不允許存取")
@@ -436,9 +482,79 @@ def api_song_file(song_id: str, filename: str):
     return FileResponse(fpath, media_type=allowed[filename], headers=headers)
 
 
+def _sanitize_simple_note(note: dict, measure: dict) -> dict | None:
+    raw_cls = str(note.get("drum_class") or "")
+    mapped_cls = BEGINNER_CLASS_MAP.get(raw_cls)
+    if mapped_cls is None or mapped_cls not in DRUM_CLASSES:
+        return None
+    qp = note.get("quantized_position") or {}
+    beat = max(1, min(4, int(qp.get("beat") or 1)))
+    raw_sub = int(qp.get("subdivision") or 0)
+    sub = 0 if raw_sub < 2 else 2
+    m_start = float(measure.get("start_ms", 0.0))
+    m_end = float(measure.get("end_ms", m_start + 1000.0))
+    span = max(100.0, m_end - m_start)
+    orig_ms = round(m_start + ((beat - 1 + sub / 4.0) / 4.0) * span, 1)
+    vel = max(0.45, min(1.0, float(note.get("velocity") or 0.74)))
+    return {
+        "drum_class": mapped_cls,
+        "original_time_ms": orig_ms,
+        "velocity": round(vel, 3),
+        "flam": False,
+        "ghost": False,
+        "accent": False,
+        "roll": 0,
+        "drag": False,
+        "quantized_position": {
+            "beat": beat,
+            "subdivision": sub,
+            "subdivision_type": "straight",
+        },
+    }
+
+
+@app.post("/api/songs/{song_id}/simplify")
+def api_simplify_song(song_id: str, req: SimplifyRequest):
+    song = db.get_song(song_id)
+    if not song:
+        raise HTTPException(status_code=404, detail="找不到這首歌")
+
+    simple_path = _sync_map_path(song_id, "simple")
+    if simple_path.exists() and not req.force:
+        sm = _load_sync_map(song_id, "simple")
+        if not _musicxml_path(song_id, "simple").exists() or not _midi_path(song_id, "simple").exists():
+            _save_sync_map_and_regenerate(song_id, sm, "simple")
+        return {
+            "ok": True,
+            "exists": True,
+            "sync_map": sm,
+            "annotations": sm.get("annotations") or {},
+            "dynamics": sm.get("dynamics") or [],
+            "line_breaks": sm.get("line_breaks") or [],
+        }
+
+    normal_sm = _load_sync_map(song_id, "normal")
+    simple_map = simplify_sync_map_to_44_eighth(
+        normal_sm,
+        annotations=song["annotations"],
+        dynamics=song["dynamics"],
+        line_breaks=song["line_breaks"],
+    )
+    _save_sync_map_and_regenerate(song_id, simple_map, "simple")
+    return {
+        "ok": True,
+        "exists": False,
+        "sync_map": simple_map,
+        "annotations": simple_map.get("annotations") or {},
+        "dynamics": simple_map.get("dynamics") or [],
+        "line_breaks": simple_map.get("line_breaks") or [],
+    }
+
+
 @app.post("/api/songs/{song_id}/edit")
 def api_edit_notes(song_id: str, req: EditNotesRequest):
-    sync_map = _load_sync_map(song_id)
+    variant = req.variant
+    sync_map = _load_sync_map(song_id, variant)
     measures_by_idx = {int(m["measure_index"]): m for m in sync_map.get("measures") or []}
     touched_measures: list[int] = []
 
@@ -473,46 +589,91 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
             continue
 
         if op.op == "replace_measure" and op.notes is not None:
-            m["notes"] = op.notes
+            if variant == "simple":
+                dedup: dict[tuple[int, int, str], dict] = {}
+                for raw_note in op.notes:
+                    clean = _sanitize_simple_note(raw_note, m)
+                    if not clean:
+                        continue
+                    qp = clean["quantized_position"]
+                    key = (qp["beat"], qp["subdivision"], base_voice(clean["drum_class"]))
+                    if key not in dedup or clean["velocity"] > dedup[key]["velocity"]:
+                        dedup[key] = clean
+                m["notes"] = sorted(
+                    dedup.values(),
+                    key=lambda n: (
+                        n["quantized_position"]["beat"],
+                        n["quantized_position"]["subdivision"],
+                        n["drum_class"],
+                    ),
+                )
+            else:
+                m["notes"] = op.notes
             continue
 
         if op.beat is None or op.subdivision is None or not op.drum_class:
             continue
 
-        target_base = base_voice(op.drum_class)
+        if variant == "simple":
+            eff_cls = BEGINNER_CLASS_MAP.get(op.drum_class)
+            if eff_cls is None:
+                continue
+            eff_beat = max(1, min(4, int(op.beat)))
+            eff_sub = 0 if int(op.subdivision) < 2 else 2
+            eff_sub_type = "straight"
+            eff_flam = False
+            eff_ghost = False
+            eff_accent = False
+            eff_roll = 0
+            eff_drag = False
+        else:
+            eff_cls = op.drum_class
+            eff_beat = int(op.beat)
+            eff_sub = int(op.subdivision)
+            eff_sub_type = op.subdivision_type
+            eff_flam = bool(op.flam)
+            eff_ghost = bool(op.ghost)
+            eff_accent = bool(op.accent)
+            eff_roll = int(op.roll or 0)
+            eff_drag = bool(op.drag)
+
+        target_base = base_voice(eff_cls)
         m["notes"] = [
             n
             for n in m["notes"]
             if not (
-                n["quantized_position"]["beat"] == op.beat
-                and n["quantized_position"]["subdivision"] == op.subdivision
-                and n["quantized_position"]["subdivision_type"] == op.subdivision_type
+                n["quantized_position"]["beat"] == eff_beat
+                and n["quantized_position"]["subdivision"] == eff_sub
+                and n["quantized_position"]["subdivision_type"] == eff_sub_type
                 and base_voice(n["drum_class"]) == target_base
             )
         ]
 
         if op.op == "set":
-            if op.drum_class not in DRUM_CLASSES:
+            if eff_cls not in DRUM_CLASSES:
                 continue
-            bpb = int(m.get("beats_per_bar") or sync_map.get("beats_per_bar", 4))
-            denom = SUBDIVISION_DENOM.get(op.subdivision_type, 4)
-            frac = (op.beat - 1 + op.subdivision / float(denom)) / max(bpb, 1)
+            bpb = 4 if variant == "simple" else int(m.get("beats_per_bar") or sync_map.get("beats_per_bar", 4))
+            denom = SUBDIVISION_DENOM.get(eff_sub_type, 4)
+            frac = (eff_beat - 1 + eff_sub / float(denom)) / max(bpb, 1)
             orig_ms = round(m["start_ms"] + frac * (m["end_ms"] - m["start_ms"]), 1)
-            vel = op.velocity if op.velocity is not None else (0.20 if op.ghost else (0.95 if op.accent else 0.74))
+            if variant == "simple":
+                vel = max(0.45, min(1.0, float(op.velocity))) if op.velocity is not None else 0.74
+            else:
+                vel = op.velocity if op.velocity is not None else (0.20 if eff_ghost else (0.95 if eff_accent else 0.74))
             m["notes"].append(
                 {
-                    "drum_class": op.drum_class,
+                    "drum_class": eff_cls,
                     "original_time_ms": orig_ms,
                     "velocity": round(float(vel), 3),
-                    "flam": bool(op.flam),
-                    "ghost": bool(op.ghost),
-                    "accent": bool(op.accent),
-                    "roll": int(op.roll or 0),
-                    "drag": bool(op.drag),
+                    "flam": eff_flam,
+                    "ghost": eff_ghost,
+                    "accent": eff_accent,
+                    "roll": eff_roll,
+                    "drag": eff_drag,
                     "quantized_position": {
-                        "beat": int(op.beat),
-                        "subdivision": int(op.subdivision),
-                        "subdivision_type": op.subdivision_type,
+                        "beat": eff_beat,
+                        "subdivision": eff_sub,
+                        "subdivision_type": eff_sub_type,
                     },
                 }
             )
@@ -525,10 +686,10 @@ def api_edit_notes(song_id: str, req: EditNotesRequest):
                 )
             )
 
-    if touched_measures:
+    if touched_measures and variant == "normal":
         db.mark_measures_edited(song_id, touched_measures)
 
-    _save_sync_map_and_regenerate(song_id, sync_map)
+    _save_sync_map_and_regenerate(song_id, sync_map, variant)
     return {"ok": True, "sync_map": sync_map}
 
 
@@ -579,9 +740,10 @@ def api_set_meter(song_id: str, req: MeterRequest):
 
 @app.post("/api/songs/{song_id}/bpm")
 def api_set_bpm(song_id: str, req: BpmUpdateRequest):
-    sync_map = _load_sync_map(song_id)
+    variant = req.variant
+    sync_map = _load_sync_map(song_id, variant)
     sync_map["bpm"] = round(float(req.bpm), 2)
-    _save_sync_map_and_regenerate(song_id, sync_map)
+    _save_sync_map_and_regenerate(song_id, sync_map, variant)
     return {"ok": True, "sync_map": sync_map}
 
 
@@ -598,15 +760,19 @@ def api_set_annotation(song_id: str, req: AnnotationRequest):
     song = db.get_song(song_id)
     if not song:
         raise HTTPException(status_code=404, detail="找不到這首歌")
-    anns = dict(song["annotations"])
+    variant = req.variant
+    sync_map = _load_sync_map(song_id, variant)
+    anns = dict((sync_map.get("annotations") or {}) if variant == "simple" else song["annotations"])
     key = str(req.measure_index)
     if req.text.strip():
         anns[key] = req.text.strip()
     else:
         anns.pop(key, None)
-    db.update_song_field(song_id, annotations=anns)
-    sync_map = _load_sync_map(song_id)
-    _save_sync_map_and_regenerate(song_id, sync_map)
+    if variant == "simple":
+        sync_map["annotations"] = anns
+    else:
+        db.update_song_field(song_id, annotations=anns)
+    _save_sync_map_and_regenerate(song_id, sync_map, variant)
     return {"ok": True, "annotations": anns}
 
 
@@ -623,9 +789,13 @@ def api_set_dynamics(song_id: str, req: DynamicsRequest):
     song = db.get_song(song_id)
     if not song:
         raise HTTPException(status_code=404, detail="找不到這首歌")
-    db.update_song_field(song_id, dynamics=req.dynamics)
-    sync_map = _load_sync_map(song_id)
-    _save_sync_map_and_regenerate(song_id, sync_map)
+    variant = req.variant
+    sync_map = _load_sync_map(song_id, variant)
+    if variant == "simple":
+        sync_map["dynamics"] = req.dynamics
+    else:
+        db.update_song_field(song_id, dynamics=req.dynamics)
+    _save_sync_map_and_regenerate(song_id, sync_map, variant)
     return {"ok": True, "dynamics": req.dynamics}
 
 
@@ -642,11 +812,14 @@ def api_set_swing(song_id: str, req: SwingRequest):
     song = db.get_song(song_id)
     if not song:
         raise HTTPException(status_code=404, detail="找不到這首歌")
-    db.update_song_field(song_id, swing=req.swing)
-    sync_map = _load_sync_map(song_id)
-    sync_map["swing"] = req.swing
-    _save_sync_map_and_regenerate(song_id, sync_map)
-    return {"ok": True, "swing": req.swing}
+    variant = req.variant
+    eff_swing = "off" if variant == "simple" else req.swing
+    sync_map = _load_sync_map(song_id, variant)
+    sync_map["swing"] = eff_swing
+    if variant != "simple":
+        db.update_song_field(song_id, swing=eff_swing)
+    _save_sync_map_and_regenerate(song_id, sync_map, variant)
+    return {"ok": True, "swing": eff_swing}
 
 
 @app.post("/api/songs/{song_id}/line_breaks")
@@ -654,9 +827,13 @@ def api_set_line_breaks(song_id: str, req: LineBreaksRequest):
     song = db.get_song(song_id)
     if not song:
         raise HTTPException(status_code=404, detail="找不到這首歌")
-    db.update_song_field(song_id, line_breaks=req.line_breaks)
-    sync_map = _load_sync_map(song_id)
-    _save_sync_map_and_regenerate(song_id, sync_map)
+    variant = req.variant
+    sync_map = _load_sync_map(song_id, variant)
+    if variant == "simple":
+        sync_map["line_breaks"] = req.line_breaks
+    else:
+        db.update_song_field(song_id, line_breaks=req.line_breaks)
+    _save_sync_map_and_regenerate(song_id, sync_map, variant)
     return {"ok": True, "line_breaks": req.line_breaks}
 
 

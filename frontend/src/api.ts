@@ -4,6 +4,7 @@ import type {
   EngineStatus,
   JobStatus,
   Playlist,
+  ScoreVariant,
   Song,
   SwingMode,
   SyncMap,
@@ -139,24 +140,42 @@ export const api = {
   fileUrl: (songId: string, filename: string) =>
     `/api/songs/${encodeURIComponent(songId)}/files/${filename}`,
 
-  syncMap: (songId: string) =>
-    jsonFetch<SyncMap>(`/api/songs/${encodeURIComponent(songId)}/files/sync_map.json`, {
-      cache: 'no-store',
+  simplifySong: (songId: string, force = false) =>
+    jsonFetch<{
+      ok: boolean;
+      exists: boolean;
+      sync_map: SyncMap;
+      annotations: Record<string, string>;
+      dynamics: DynamicMark[];
+      line_breaks: number[];
+    }>(`/api/songs/${encodeURIComponent(songId)}/simplify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force }),
     }),
 
-  musicXml: async (songId: string): Promise<string> => {
-    const res = await fetch(`/api/songs/${encodeURIComponent(songId)}/files/score.musicxml`, {
+  syncMap: (songId: string, variant: ScoreVariant = 'normal') =>
+    jsonFetch<SyncMap>(
+      `/api/songs/${encodeURIComponent(songId)}/files/${
+        variant === 'simple' ? 'sync_map_simple.json' : 'sync_map.json'
+      }`,
+      { cache: 'no-store' },
+    ),
+
+  musicXml: async (songId: string, variant: ScoreVariant = 'normal'): Promise<string> => {
+    const filename = variant === 'simple' ? 'score_simple.musicxml' : 'score.musicxml';
+    const res = await fetch(`/api/songs/${encodeURIComponent(songId)}/files/${filename}`, {
       cache: 'no-store',
     });
     if (!res.ok) throw new Error('載入 MusicXML 譜面失敗');
     return res.text();
   },
 
-  editNotes: (songId: string, ops: Record<string, unknown>[]) =>
+  editNotes: (songId: string, ops: Record<string, unknown>[], variant: ScoreVariant = 'normal') =>
     jsonFetch<{ ok: boolean; sync_map: SyncMap }>(`/api/songs/${encodeURIComponent(songId)}/edit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ops, commit: true }),
+      body: JSON.stringify({ ops, commit: true, variant }),
     }),
 
   setMeter: (
@@ -180,53 +199,66 @@ export const api = {
       },
     ),
 
-  setBpm: (songId: string, bpm: number) =>
+  setBpm: (songId: string, bpm: number, variant: ScoreVariant = 'normal') =>
     jsonFetch<{ ok: boolean; sync_map: SyncMap }>(
       `/api/songs/${encodeURIComponent(songId)}/bpm`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bpm }),
+        body: JSON.stringify({ bpm, variant }),
       },
     ),
 
-  setAnnotation: (songId: string, measure_index: number, text: string) =>
+  setAnnotation: (
+    songId: string,
+    measure_index: number,
+    text: string,
+    variant: ScoreVariant = 'normal',
+  ) =>
     jsonFetch<{ ok: boolean; annotations: Record<string, string> }>(
       `/api/songs/${encodeURIComponent(songId)}/annotations`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ measure_index, text }),
+        body: JSON.stringify({ measure_index, text, variant }),
       },
     ),
 
-  setDynamics: (songId: string, dynamics: DynamicMark[]) =>
+  setDynamics: (
+    songId: string,
+    dynamics: DynamicMark[],
+    variant: ScoreVariant = 'normal',
+  ) =>
     jsonFetch<{ ok: boolean; dynamics: DynamicMark[] }>(
       `/api/songs/${encodeURIComponent(songId)}/dynamics`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dynamics }),
+        body: JSON.stringify({ dynamics, variant }),
       },
     ),
 
-  setSwing: (songId: string, swing: SwingMode) =>
+  setSwing: (songId: string, swing: SwingMode, variant: ScoreVariant = 'normal') =>
     jsonFetch<{ ok: boolean; swing: SwingMode }>(
       `/api/songs/${encodeURIComponent(songId)}/swing`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ swing }),
+        body: JSON.stringify({ swing, variant }),
       },
     ),
 
-  setLineBreaks: (songId: string, line_breaks: number[]) =>
+  setLineBreaks: (
+    songId: string,
+    line_breaks: number[],
+    variant: ScoreVariant = 'normal',
+  ) =>
     jsonFetch<{ ok: boolean; line_breaks: number[] }>(
       `/api/songs/${encodeURIComponent(songId)}/line_breaks`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ line_breaks }),
+        body: JSON.stringify({ line_breaks, variant }),
       },
     ),
 
