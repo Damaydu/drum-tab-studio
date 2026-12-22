@@ -282,8 +282,29 @@ export function ScoreViewer({
       setMeasureBoxes(boxes);
     };
 
+    const findScrollParent = (node: HTMLElement | null): HTMLElement | null => {
+      let cur = node?.parentElement ?? null;
+      while (cur) {
+        const style = window.getComputedStyle(cur);
+        if (/(auto|scroll)/.test(style.overflowY) && cur.scrollHeight > cur.clientHeight + 2) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+      return null;
+    };
+
+    let lastRenderedWidth = Math.round(el.clientWidth);
+
     const renderScore = async () => {
       try {
+        const scrollParent = findScrollParent(wrapRef.current);
+        const savedScrollTop = scrollParent ? scrollParent.scrollTop : window.scrollY;
+        const prevH = el.offsetHeight;
+        if (prevH > 120) {
+          el.style.minHeight = `${prevH}px`;
+        }
+
         el.innerHTML = '';
         const osmd = new OpenSheetMusicDisplay(el, {
           autoResize: false,
@@ -307,8 +328,20 @@ export function ScoreViewer({
         await osmd.load(musicXml);
         if (cancelled) return;
         osmd.render();
+        lastRenderedWidth = Math.round(el.clientWidth);
         extractBoxes(osmd);
+
+        window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          el.style.minHeight = '';
+          if (scrollParent) {
+            scrollParent.scrollTop = savedScrollTop;
+          } else if (Math.abs(window.scrollY - savedScrollTop) > 4) {
+            window.scrollTo({ top: savedScrollTop, behavior: 'auto' });
+          }
+        });
       } catch (err) {
+        el.style.minHeight = '';
         console.error('OSMD render error:', err);
       }
     };
@@ -316,17 +349,28 @@ export function ScoreViewer({
     void renderScore();
 
     let resizeTimer = 0;
-    const onResize = () => {
+    const scheduleRerender = () => {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
-        if (!cancelled) void renderScore();
-      }, 150);
+        if (cancelled) return;
+        const nextW = Math.round(el.clientWidth);
+        if (nextW > 100 && Math.abs(nextW - lastRenderedWidth) >= 8) {
+          void renderScore();
+        }
+      }, 140);
     };
-    window.addEventListener('resize', onResize);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => scheduleRerender());
+      ro.observe(el);
+    }
+    window.addEventListener('resize', scheduleRerender);
     return () => {
       cancelled = true;
       window.clearTimeout(resizeTimer);
-      window.removeEventListener('resize', onResize);
+      ro?.disconnect();
+      window.removeEventListener('resize', scheduleRerender);
     };
   }, [musicXml, zoom, measuresPerLine, visibleMeasures, syncMap.beats_per_bar]);
 
@@ -386,18 +430,38 @@ export function ScoreViewer({
     };
   }, [activeBox, visualMs]);
 
-  // Smooth auto-scroll whenever playback moves to a different staff system
+  // Smooth auto-scroll whenever playback moves to a different staff system (supports split-pane container)
   useEffect(() => {
     if (!playing || !activeBox || !wrapRef.current) return;
     const systemKey = Math.round(activeBox.y);
     if (lastScrolledYRef.current === systemKey) return;
     lastScrolledYRef.current = systemKey;
-    const rect = wrapRef.current.getBoundingClientRect();
-    const boxAbsY = window.scrollY + rect.top + activeBox.y;
-    const viewTop = window.scrollY;
-    const viewBottom = viewTop + window.innerHeight - 220;
-    if (boxAbsY < viewTop + 70 || boxAbsY > viewBottom) {
-      window.scrollTo({ top: Math.max(0, boxAbsY - 140), behavior: 'smooth' });
+
+    let scrollParent: HTMLElement | null = wrapRef.current.parentElement;
+    while (scrollParent) {
+      const style = window.getComputedStyle(scrollParent);
+      if (/(auto|scroll)/.test(style.overflowY) && scrollParent.scrollHeight > scrollParent.clientHeight + 2) {
+        break;
+      }
+      scrollParent = scrollParent.parentElement;
+    }
+
+    const wrapRect = wrapRef.current.getBoundingClientRect();
+    if (scrollParent) {
+      const parentRect = scrollParent.getBoundingClientRect();
+      const boxInPaneY = scrollParent.scrollTop + (wrapRect.top - parentRect.top) + activeBox.y;
+      const viewTop = scrollParent.scrollTop;
+      const viewBottom = viewTop + scrollParent.clientHeight - 140;
+      if (boxInPaneY < viewTop + 48 || boxInPaneY > viewBottom) {
+        scrollParent.scrollTo({ top: Math.max(0, boxInPaneY - 96), behavior: 'smooth' });
+      }
+    } else {
+      const boxAbsY = window.scrollY + wrapRect.top + activeBox.y;
+      const viewTop = window.scrollY;
+      const viewBottom = viewTop + window.innerHeight - 220;
+      if (boxAbsY < viewTop + 70 || boxAbsY > viewBottom) {
+        window.scrollTo({ top: Math.max(0, boxAbsY - 140), behavior: 'smooth' });
+      }
     }
   }, [playing, activeBox]);
 

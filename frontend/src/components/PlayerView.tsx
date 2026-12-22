@@ -171,6 +171,13 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
 
   // UI modes & drawers
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editorWidth, setEditorWidth] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('drumsync_editor_width') || '440');
+    return Number.isFinite(raw) ? Math.max(340, Math.min(640, Math.round(raw))) : 440;
+  });
+  const [resizingEditor, setResizingEditor] = useState(false);
+  const measureEntrySnapRef = useRef<MeasureSnapshot | null>(null);
+  const measureDirtyRef = useRef<boolean>(false);
   const [selectedMeasure, setSelectedMeasure] = useState<number>(1);
   const [selectedRange, setSelectedRange] = useState<[number, number] | null>(null);
   const [showVideo, setShowVideo] = useState(false);
@@ -638,17 +645,94 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
     await reloadScore(variant);
   }, [redoStack, syncMap, song.song_id, variant, reloadScore]);
 
+  const snapKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!editorOpen || !syncMap) {
+      if (!editorOpen) {
+        snapKeyRef.current = '';
+        measureEntrySnapRef.current = null;
+        measureDirtyRef.current = false;
+      }
+      return;
+    }
+    const key = `${variant}:${selectedMeasure}`;
+    if (snapKeyRef.current === key && measureEntrySnapRef.current) return;
+    const m = syncMap.measures.find((x) => x.measure_index === selectedMeasure);
+    if (!m) return;
+    snapKeyRef.current = key;
+    measureEntrySnapRef.current = {
+      measureIndex: selectedMeasure,
+      notes: m.notes.map((n) => ({
+        ...n,
+        quantized_position: { ...n.quantized_position },
+      })),
+    };
+    measureDirtyRef.current = false;
+  }, [editorOpen, selectedMeasure, variant, syncMap]);
+
   const handleEditOps = useCallback(
     async (ops: Record<string, unknown>[]) => {
       const firstMeasure = ops.find((o) => typeof o.measure_index === 'number')?.measure_index as
         | number
         | undefined;
-      if (firstMeasure !== undefined) pushUndoSnapshot(firstMeasure);
+      if (firstMeasure !== undefined) {
+        pushUndoSnapshot(firstMeasure);
+        if (firstMeasure === selectedMeasure) {
+          measureDirtyRef.current = true;
+        }
+      }
       await api.editNotes(song.song_id, ops, variant);
       setSelectedRange(null);
       await reloadScore(variant);
     },
-    [pushUndoSnapshot, song.song_id, variant, reloadScore],
+    [pushUndoSnapshot, selectedMeasure, song.song_id, variant, reloadScore],
+  );
+
+  const handleCancelEditor = useCallback(async () => {
+    const snap = measureEntrySnapRef.current;
+    if (measureDirtyRef.current && snap) {
+      await api.editNotes(
+        song.song_id,
+        [{ op: 'replace_measure', measure_index: snap.measureIndex, notes: snap.notes }],
+        variant,
+      );
+      await reloadScore(variant);
+    }
+    measureDirtyRef.current = false;
+    setEditorOpen(false);
+    setSelectedRange(null);
+  }, [song.song_id, variant, reloadScore]);
+
+  const startResizeEditor = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = editorWidth;
+      setResizingEditor(true);
+      let latestW = startW;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = startX - ev.clientX;
+        const maxW = Math.min(640, Math.max(360, window.innerWidth - 360));
+        latestW = Math.max(340, Math.min(maxW, Math.round(startW + dx)));
+        setEditorWidth(latestW);
+      };
+
+      const onUp = () => {
+        setResizingEditor(false);
+        try {
+          localStorage.setItem('drumsync_editor_width', String(latestW));
+        } catch {
+          /* ignore */
+        }
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [editorWidth],
   );
 
   // Keyboard shortcuts
@@ -1019,53 +1103,78 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
         </div>
       )}
 
-      {/* Main Content Stage (Portrait: video top; Landscape/Fullscreen: video left) */}
-      <div className="player-content">
-        <div className={`player-stage ${showVideo && songMeta.youtube_id ? 'with-video' : ''}`}>
-          {songMeta.youtube_id && showVideo && (
-            <div className="video-column no-print">
-              <YouTubeSyncPane videoId={songMeta.youtube_id} getClock={getClock} visible={showVideo} />
-            </div>
-          )}
+      {/* Main Content Stage: Desktop Split Pane (left scrolling score + teal resizer + right fixed editor); Mobile stacks cleanly */}
+      <div
+        className={[
+          'player-content',
+          editorOpen && !fullscreenScore ? 'is-editor-split' : '',
+          resizingEditor ? 'is-resizing' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
+        <div className="score-scroll-pane">
+          <div className={`player-stage ${showVideo && songMeta.youtube_id ? 'with-video' : ''}`}>
+            {songMeta.youtube_id && showVideo && (
+              <div className="video-column no-print">
+                <YouTubeSyncPane videoId={songMeta.youtube_id} getClock={getClock} visible={showVideo} />
+              </div>
+            )}
 
-          <div className="score-column">
-            {loading && (
-              <div className="loading-card no-print">
-                <p>{loading.label}</p>
-                <div className="progress-track">
-                  <div className="progress-fill" style={{ width: `${loading.pct}%` }} />
+            <div className="score-column">
+              {loading && (
+                <div className="loading-card no-print">
+                  <p>{loading.label}</p>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${loading.pct}%` }} />
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {loadErr && (
-              <div className="alert-error no-print" role="alert">
-                {loadErr}
-              </div>
-            )}
+              {loadErr && (
+                <div className="alert-error no-print" role="alert">
+                  {loadErr}
+                </div>
+              )}
 
-            {syncMap && musicXml && (
-              <ScoreViewer
-                musicXml={musicXml}
-                syncMap={syncMap}
-                currentTimeS={currentTime}
-                playing={playing}
-                syncOffsetMs={syncOffsetMs}
-                selectedMeasure={selectedMeasure}
-                selectedRange={selectedRange}
-                editorOpen={editorOpen}
-                abMode={abMode}
-                abStartMeasure={abStartMeasure}
-                loopRange={loop}
-                zoom={zoom}
-                measuresPerLine={measuresPerLine}
-                theme={theme}
-                onSelectMeasure={handleSelectMeasure}
-                onLongPressMeasure={handleLongPressMeasure}
-              />
-            )}
+              {syncMap && musicXml && (
+                <ScoreViewer
+                  musicXml={musicXml}
+                  syncMap={syncMap}
+                  currentTimeS={currentTime}
+                  playing={playing}
+                  syncOffsetMs={syncOffsetMs}
+                  selectedMeasure={selectedMeasure}
+                  selectedRange={selectedRange}
+                  editorOpen={editorOpen}
+                  abMode={abMode}
+                  abStartMeasure={abStartMeasure}
+                  loopRange={loop}
+                  zoom={zoom}
+                  measuresPerLine={measuresPerLine}
+                  theme={theme}
+                  onSelectMeasure={handleSelectMeasure}
+                  onLongPressMeasure={handleLongPressMeasure}
+                />
+              )}
+            </div>
+          </div>
+        </div>
 
-            {editorOpen && syncMap && !fullscreenScore && (
+        {editorOpen && syncMap && !fullscreenScore && (
+          <>
+            <div
+              className="editor-resizer no-print"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="調整編輯面板寬度"
+              title="左右拖拉調整編輯面板寬度"
+              onPointerDown={startResizeEditor}
+            />
+            <aside
+              className="editor-side-pane no-print"
+              style={{ '--editor-w': `${editorWidth}px` } as React.CSSProperties}
+            >
               <DrumEditorPanel
                 syncMap={syncMap}
                 measureIndex={selectedMeasure}
@@ -1084,6 +1193,7 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
                   setEditorOpen(false);
                   setSelectedRange(null);
                 }}
+                onCancel={handleCancelEditor}
                 onSelectMeasure={(m) => handleSelectMeasure(m, true)}
                 onAudition={(cls, vel) => void engineRef.current?.auditionVoice(cls, vel)}
                 onEditOps={handleEditOps}
@@ -1130,9 +1240,9 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
                   await reloadScore(variant);
                 }}
               />
-            )}
-          </div>
-        </div>
+            </aside>
+          </>
+        )}
 
         {/* Fullscreen bottom-right collapsible video toggle (when YouTube song) */}
         {fullscreenScore && songMeta.youtube_id && (

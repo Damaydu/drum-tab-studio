@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -8,7 +9,13 @@ from typing import Any
 
 from .engine.base import CURRENT_TRANSCRIBER_VERSION
 
-DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+_ENV_DATA_DIR = os.environ.get("DRUMSYNC_DATA_DIR", "").strip()
+DATA_DIR = (
+    (Path(_ENV_DATA_DIR) if Path(_ENV_DATA_DIR).is_absolute() else (_ROOT_DIR / _ENV_DATA_DIR))
+    if _ENV_DATA_DIR
+    else (_ROOT_DIR / "data")
+)
 SONGS_DIR = DATA_DIR / "songs"
 DB_PATH = DATA_DIR / "drumsync.db"
 

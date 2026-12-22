@@ -37,6 +37,7 @@ export interface DrumNote {
   accent: boolean;
   roll: number;
   drag: boolean;
+  auto_filled?: boolean;
   quantized_position: QuantizedPosition;
 }
 
@@ -182,16 +183,6 @@ export interface DrumRowConfig {
 export const CORE_DRUM_ROWS: DrumRowConfig[] = [
   { row: 'cymbal', label: 'Crash', short: 'CR', group: 'cymbals' },
   {
-    row: 'ride',
-    label: 'Ride',
-    short: 'RD',
-    group: 'cymbals',
-    variants: [
-      { cls: 'ride', label: 'Ride' },
-      { cls: 'ride_bell', label: 'Ride 鈴' },
-    ],
-  },
-  {
     row: 'hihat',
     label: 'Hi-hat',
     short: 'HH',
@@ -199,6 +190,16 @@ export const CORE_DRUM_ROWS: DrumRowConfig[] = [
     variants: [
       { cls: 'hihat', label: 'Hi-hat（閉）' },
       { cls: 'hihat_open', label: 'Hi-hat（開）' },
+    ],
+  },
+  {
+    row: 'ride',
+    label: 'Ride',
+    short: 'RD',
+    group: 'cymbals',
+    variants: [
+      { cls: 'ride', label: 'Ride' },
+      { cls: 'ride_bell', label: 'Ride 鈴' },
     ],
   },
   { row: 'tom', label: 'Tom 1', short: 'T1', group: 'drums' },
