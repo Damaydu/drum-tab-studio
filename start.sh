@@ -8,6 +8,7 @@ if [ ! -f "$ROOT/frontend/dist/index.html" ]; then
   npm --prefix "$ROOT/frontend" run build
 fi
 
-echo "Starting DrumSync Studio (Local) on http://127.0.0.1:8000 ..."
+PORT="${PORT:-8000}"
+echo "Starting DrumSync Studio (Local) on http://127.0.0.1:${PORT} ..."
 cd "$ROOT/backend"
-exec "$ROOT/backend/.venv/bin/uvicorn" app.main:app --host 0.0.0.0 --port 8000
+exec "$ROOT/backend/.venv/bin/uvicorn" app.main:app --host 0.0.0.0 --port "$PORT"
