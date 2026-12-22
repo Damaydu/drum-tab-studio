@@ -2,6 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import type { LoopRange, SyncMap } from '../types';
 
+interface CursorStep {
+  timeMs: number;
+  x: number;
+  width: number;
+}
+
 interface MeasureBox {
   measureIndex: number;
   endMeasureIndex: number;
@@ -11,6 +17,10 @@ interface MeasureBox {
   y: number;
   width: number;
   height: number;
+  noteStartX: number;
+  noteEndX: number;
+  isMultiRest: boolean;
+  steps: CursorStep[];
 }
 
 interface Props {
@@ -32,10 +42,15 @@ interface Props {
   onLongPressMeasure?: (measureIndex: number) => void;
 }
 
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
 /**
  * Clean light-paper OpenSheetMusicDisplay + VexFlow drum notation viewer:
- * - No cluttered measure-chip bar above the sheet (1:1 with reference screenshot)
- * - Accurate multi-measure rest (<multiple-rest>) coordinate & playhead span mapping
+ * - Accurate multi-measure rest (<multiple-rest>) mapping by MeasureNumber (never skips indices)
+ * - MuseScore-style translucent blue tracking box stepping over active notes/beats
+ *   and gliding smoothly across multi-measure rests
  * - Click to seek/edit, two-click A-B loop selection, Shift+Click / mobile long-press multi-measure selection
  */
 export function ScoreViewer({
@@ -58,7 +73,7 @@ export function ScoreViewer({
 }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const lastScrolledMeasureRef = useRef<number>(-1);
+  const lastScrolledYRef = useRef<number>(-1);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
   const [measureBoxes, setMeasureBoxes] = useState<MeasureBox[]>([]);
@@ -68,12 +83,6 @@ export function ScoreViewer({
     [syncMap],
   );
 
-  const visibleByNumber = useMemo(() => {
-    const map = new Map<number, (typeof visibleMeasures)[number]>();
-    visibleMeasures.forEach((m) => map.set(m.measure_index, m));
-    return map;
-  }, [visibleMeasures]);
-
   // Apply Bluetooth / audio-visual sync offset
   const visualMs = Math.max(0, currentTimeS * 1000 + syncOffsetMs);
   const activeMeasureObj =
@@ -81,7 +90,7 @@ export function ScoreViewer({
     visibleMeasures[0];
   const activeMeasure = activeMeasureObj?.measure_index ?? 1;
 
-  // Render MusicXML with OpenSheetMusicDisplay and capture exact measure boxes (handling multi-rests)
+  // Render MusicXML with OpenSheetMusicDisplay and capture exact measure & staff-entry boxes
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !musicXml) return;
@@ -92,15 +101,30 @@ export function ScoreViewer({
       const hostRect = el.getBoundingClientRect();
       const boxes: MeasureBox[] = [];
 
+      const visibleIndexByNumber = new Map<number, number>();
+      visibleMeasures.forEach((m, idx) => {
+        visibleIndexByNumber.set(m.measure_index, idx);
+      });
+
       const gSheet = osmd.GraphicSheet as unknown as {
         MeasureList?: Array<
           Array<{
             MeasureNumber?: number;
             IsExtraGraphicalMeasure?: boolean;
+            beginInstructionsWidth?: number;
+            endInstructionsWidth?: number;
+            multiRestElement?: unknown;
             parentSourceMeasure?: {
               MeasureNumber?: number;
               multipleRestMeasures?: number;
+              Duration?: { RealValue?: number };
             };
+            staffEntries?: Array<{
+              relInMeasureTimestamp?: { RealValue?: number };
+              PositionAndShape?: {
+                AbsolutePosition?: { x: number; y: number };
+              };
+            }>;
             PositionAndShape?: {
               AbsolutePosition?: { x: number; y: number };
               Size?: { width: number; height: number };
@@ -115,42 +139,115 @@ export function ScoreViewer({
       const seenKeys = new Set<string>();
 
       if (gSheet?.MeasureList?.length) {
-        let i = 0;
-        while (i < gSheet.MeasureList.length) {
-          const gm = gSheet.MeasureList[i]?.[0];
+        for (const row of gSheet.MeasureList) {
+          const gm = row?.[0];
           const ps = gm?.PositionAndShape;
-          const mData = visibleMeasures[i];
-          if (!ps?.AbsolutePosition || !ps?.Size || !mData || ps.Size.width <= 0.1) {
-            i += 1;
+          if (!gm || gm.IsExtraGraphicalMeasure || !ps?.AbsolutePosition || !ps?.Size || ps.Size.width <= 0.1) {
             continue;
           }
 
-          // Check if this measure starts a multi-measure rest
-          const mrCount = Math.max(1, gm?.parentSourceMeasure?.multipleRestMeasures || 1);
-          const endIdx = Math.min(visibleMeasures.length - 1, i + mrCount - 1);
+          const mNum = gm.MeasureNumber ?? gm.parentSourceMeasure?.MeasureNumber ?? -1;
+          const startIdx = visibleIndexByNumber.get(mNum);
+          if (startIdx === undefined) continue;
+
+          const mData = visibleMeasures[startIdx];
+          if (!mData) continue;
+
+          const mrCount = Math.max(1, gm.parentSourceMeasure?.multipleRestMeasures || 1);
+          const endIdx = Math.min(visibleMeasures.length - 1, startIdx + mrCount - 1);
           const endData = visibleMeasures[endIdx] ?? mData;
 
           const x = ps.AbsolutePosition.x * unitPx;
-          const topOffset = (ps.BorderTop ?? -1.2) * unitPx;
-          const y = ps.AbsolutePosition.y * unitPx + topOffset;
+          const staffTop = ps.AbsolutePosition.y * unitPx;
+          const y = staffTop - 1.5 * unitPx;
           const width = Math.max(26, ps.Size.width * unitPx);
-          const height = Math.max(52, ((ps.BorderBottom ?? 5.2) - (ps.BorderTop ?? -1.2)) * unitPx);
+          const height = Math.max(48, 7.2 * unitPx);
+
+          const beginW = (gm.beginInstructionsWidth || 0) * unitPx;
+          const endW = (gm.endInstructionsWidth || 0) * unitPx;
+          const noteStartX = x + beginW;
+          const noteEndX = x + Math.max(beginW + 20, width - endW);
 
           const dedupeKey = `${Math.round(x)}:${Math.round(y)}:${Math.round(width)}`;
-          if (!seenKeys.has(dedupeKey)) {
-            seenKeys.add(dedupeKey);
-            boxes.push({
-              measureIndex: mData.measure_index,
-              endMeasureIndex: endData.measure_index,
-              startMs: mData.start_ms,
-              endMs: endData.end_ms,
-              x,
-              y,
-              width,
-              height,
-            });
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+
+          const isMultiRest = mrCount > 1 || Boolean(gm.multiRestElement);
+          const steps: CursorStep[] = [];
+
+          if (!isMultiRest && gm.staffEntries?.length) {
+            const bpb = mData.beats_per_bar || syncMap.beats_per_bar || 4;
+            const beatDenom = [6, 7, 12].includes(bpb) ? 8 : 4;
+            const measureDurReal = gm.parentSourceMeasure?.Duration?.RealValue || bpb / beatDenom;
+
+            const dedupMap = new Map<number, { rel: number; x: number }>();
+            for (const entry of gm.staffEntries) {
+              const rel = entry.relInMeasureTimestamp?.RealValue;
+              const rawX = entry.PositionAndShape?.AbsolutePosition?.x;
+              if (rel === undefined || !Number.isFinite(rel) || rawX === undefined || !Number.isFinite(rawX)) {
+                continue;
+              }
+              const entryX = rawX * unitPx;
+              if (entryX < noteStartX - 8) continue;
+              const key = Math.round(rel * 96);
+              const existing = dedupMap.get(key);
+              if (!existing || entryX < existing.x) {
+                dedupMap.set(key, { rel, x: entryX });
+              }
+            }
+
+            const sortedEntries = Array.from(dedupMap.values()).sort((a, b) => a.rel - b.rel);
+            const barDurMs = Math.max(50, endData.end_ms - mData.start_ms);
+
+            if (sortedEntries.length <= 1) {
+              // Single-measure whole rest: step evenly beat-by-beat across the measure
+              const spanStart = noteStartX + 4;
+              const spanEnd = Math.max(spanStart + 20, noteEndX - 4);
+              const beatW = (spanEnd - spanStart) / Math.max(1, bpb);
+              const boxW = Math.max(18, Math.min(30, beatW * 0.78));
+              for (let b = 0; b < bpb; b++) {
+                steps.push({
+                  timeMs: mData.start_ms + (b / Math.max(1, bpb)) * barDurMs,
+                  x: spanStart + (b + 0.5) * beatW,
+                  width: boxW,
+                });
+              }
+            } else {
+              for (let idx = 0; idx < sortedEntries.length; idx++) {
+                const cur = sortedEntries[idx];
+                const nextX =
+                  idx + 1 < sortedEntries.length
+                    ? sortedEntries[idx + 1].x
+                    : Math.max(cur.x + 24, noteEndX);
+                const prevX = idx > 0 ? sortedEntries[idx - 1].x : noteStartX;
+                const gap = Math.min(
+                  idx + 1 < sortedEntries.length ? nextX - cur.x : Math.max(20, (nextX - cur.x) * 0.9),
+                  idx > 0 ? cur.x - prevX : Math.max(20, nextX - cur.x),
+                );
+                const boxW = Math.max(18, Math.min(30, Number.isFinite(gap) && gap > 0 ? gap * 0.85 : 22));
+                steps.push({
+                  timeMs: mData.start_ms + clamp01(cur.rel / measureDurReal) * barDurMs,
+                  x: cur.x,
+                  width: boxW,
+                });
+              }
+            }
           }
-          i += mrCount;
+
+          boxes.push({
+            measureIndex: mData.measure_index,
+            endMeasureIndex: endData.measure_index,
+            startMs: mData.start_ms,
+            endMs: endData.end_ms,
+            x,
+            y,
+            width,
+            height,
+            noteStartX,
+            noteEndX,
+            isMultiRest,
+            steps,
+          });
         }
       }
 
@@ -162,15 +259,21 @@ export function ScoreViewer({
           if (!mData) return;
           const r = stave.getBoundingClientRect();
           if (r.width > 5) {
+            const x = r.left - hostRect.left;
+            const y = r.top - hostRect.top - 16;
             boxes.push({
               measureIndex: mData.measure_index,
               endMeasureIndex: mData.measure_index,
               startMs: mData.start_ms,
               endMs: mData.end_ms,
-              x: r.left - hostRect.left,
-              y: r.top - hostRect.top - 16,
+              x,
+              y,
               width: r.width,
               height: Math.max(60, r.height + 32),
+              noteStartX: x + 12,
+              noteEndX: x + Math.max(32, r.width - 12),
+              isMultiRest: false,
+              steps: [],
             });
           }
         });
@@ -225,27 +328,70 @@ export function ScoreViewer({
       window.clearTimeout(resizeTimer);
       window.removeEventListener('resize', onResize);
     };
-  }, [musicXml, zoom, measuresPerLine, visibleMeasures, visibleByNumber]);
+  }, [musicXml, zoom, measuresPerLine, visibleMeasures, syncMap.beats_per_bar]);
 
-  const activeBox = useMemo(
-    () =>
-      measureBoxes.find(
-        (b) => activeMeasure >= b.measureIndex && activeMeasure <= b.endMeasureIndex,
-      ) ?? null,
-    [measureBoxes, activeMeasure],
-  );
+  const activeBox = useMemo(() => {
+    if (!measureBoxes.length) return null;
+    const found = measureBoxes.find((b) => visualMs >= b.startMs && visualMs < b.endMs);
+    if (found) return found;
+    if (visualMs < measureBoxes[0].startMs) return measureBoxes[0];
+    return measureBoxes[measureBoxes.length - 1];
+  }, [measureBoxes, visualMs]);
 
-  const progressInActiveBox = useMemo(() => {
-    if (!activeBox) return 0;
-    const span = Math.max(50, activeBox.endMs - activeBox.startMs);
-    return Math.max(0, Math.min(1, (visualMs - activeBox.startMs) / span));
+  const cursorRect = useMemo(() => {
+    if (!activeBox) return null;
+    if (activeBox.isMultiRest) {
+      const boxW = 24;
+      const startL = activeBox.noteStartX + 6;
+      const endL = Math.max(startL, activeBox.noteEndX - boxW - 6);
+      const progress = clamp01((visualMs - activeBox.startMs) / Math.max(50, activeBox.endMs - activeBox.startMs));
+      return {
+        left: startL + (endL - startL) * progress,
+        top: activeBox.y,
+        width: boxW,
+        height: activeBox.height,
+        isGliding: true,
+      };
+    }
+
+    if (activeBox.steps.length > 0) {
+      let chosen = activeBox.steps[0];
+      const lookaheadMs = visualMs + 12;
+      for (const s of activeBox.steps) {
+        if (s.timeMs <= lookaheadMs) {
+          chosen = s;
+        } else {
+          break;
+        }
+      }
+      return {
+        left: chosen.x - chosen.width / 2,
+        top: activeBox.y,
+        width: chosen.width,
+        height: activeBox.height,
+        isGliding: false,
+      };
+    }
+
+    const boxW = 24;
+    const startL = activeBox.noteStartX;
+    const endL = Math.max(startL, activeBox.noteEndX - boxW);
+    const progress = clamp01((visualMs - activeBox.startMs) / Math.max(50, activeBox.endMs - activeBox.startMs));
+    return {
+      left: startL + (endL - startL) * progress,
+      top: activeBox.y,
+      width: boxW,
+      height: activeBox.height,
+      isGliding: true,
+    };
   }, [activeBox, visualMs]);
 
-  // Smooth auto-scroll when playhead advances across systems
+  // Smooth auto-scroll whenever playback moves to a different staff system
   useEffect(() => {
     if (!playing || !activeBox || !wrapRef.current) return;
-    if (lastScrolledMeasureRef.current === activeBox.measureIndex) return;
-    lastScrolledMeasureRef.current = activeBox.measureIndex;
+    const systemKey = Math.round(activeBox.y);
+    if (lastScrolledYRef.current === systemKey) return;
+    lastScrolledYRef.current = systemKey;
     const rect = wrapRef.current.getBoundingClientRect();
     const boxAbsY = window.scrollY + rect.top + activeBox.y;
     const viewTop = window.scrollY;
@@ -279,6 +425,7 @@ export function ScoreViewer({
           <div className="score-overlay no-print">
             {measureBoxes.map((box) => {
               const isSelected =
+                editorOpen &&
                 selectedMeasure !== null &&
                 selectedMeasure >= box.measureIndex &&
                 selectedMeasure <= box.endMeasureIndex;
@@ -347,13 +494,20 @@ export function ScoreViewer({
               );
             })}
 
-            {activeBox && (
+            {cursorRect && (
               <div
-                className={`playhead-line ${playing ? 'playing' : ''}`}
+                className={[
+                  'playhead-cursor',
+                  playing ? 'playing' : '',
+                  cursorRect.isGliding ? 'is-gliding' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
                 style={{
-                  left: `${activeBox.x + activeBox.width * progressInActiveBox}px`,
-                  top: `${activeBox.y}px`,
-                  height: `${activeBox.height}px`,
+                  left: `${cursorRect.left}px`,
+                  top: `${cursorRect.top}px`,
+                  width: `${cursorRect.width}px`,
+                  height: `${cursorRect.height}px`,
                 }}
               />
             )}

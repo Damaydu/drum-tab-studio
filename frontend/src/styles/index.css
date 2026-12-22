@@ -545,18 +545,25 @@ select {
   border: 1.5px dashed var(--accent);
 }
 
-.playhead-line {
+.playhead-cursor {
   position: absolute;
-  width: 2px;
-  background: var(--accent);
-  border-radius: 2px;
   pointer-events: none;
-  opacity: 0.72;
-  transition: left 0.04s linear;
+  background: rgba(33, 133, 208, 0.30);
+  border: 1.5px solid rgba(25, 118, 210, 0.55);
+  border-radius: 5px;
+  transition: left 0.055s ease-out, top 0.08s ease-out, width 0.06s ease-out;
 }
-.playhead-line.playing {
-  opacity: 1;
-  box-shadow: 0 0 8px rgba(13, 115, 119, 0.45);
+.playhead-cursor.is-gliding {
+  transition: left 0.04s linear, top 0.08s ease-out, width 0.06s ease-out;
+}
+.playhead-cursor.playing {
+  background: rgba(33, 133, 208, 0.34);
+  border-color: rgba(25, 118, 210, 0.68);
+}
+[data-theme='dark'] .playhead-cursor,
+.osmd-paper.dark .playhead-cursor {
+  background: rgba(56, 178, 240, 0.32);
+  border-color: rgba(86, 198, 255, 0.6);
 }
 
 /* ================= Bottom 2-Row Transport Dock ================= */
