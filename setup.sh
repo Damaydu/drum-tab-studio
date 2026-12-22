@@ -100,6 +100,13 @@ PY
     "$PIP" install --no-deps "adtof-pytorch @ git+https://github.com/xavriley/ADTOF-pytorch.git" \
       || echo "Warning: adtof-pytorch install failed; spectral DSP transcriber fallback will be used."
   fi
+
+  # 6-stem Neural DrumKit separator (MDX23C DrumSep, pure PyTorch)
+  if ! "$PIP" install "mdxnet-infer @ git+https://github.com/openmirlab/mdxnet-infer.git"; then
+    echo "Retrying mdxnet-infer with --no-deps fallback..."
+    "$PIP" install --no-deps "mdxnet-infer @ git+https://github.com/openmirlab/mdxnet-infer.git" \
+      || echo "Warning: mdxnet-infer install failed; v3 will run with dual-pass ADTOF + groove grammar."
+  fi
 fi
 
 if [ "$DEMUCS_OK" -eq 1 ] && "$VENV_PY" -c "import torch, demucs.separate" >/dev/null 2>&1; then
@@ -133,6 +140,7 @@ print(f"  - ffmpeg: {'OK' if shutil.which('ffmpeg') and shutil.which('ffprobe') 
 print(f"  - yt-dlp: {'OK' if check_mod('yt_dlp') or shutil.which('yt-dlp') else 'MISSING'}")
 print(f"  - dsp (librosa/HPSS): {'OK' if check_mod('librosa') else 'MISSING'}")
 print(f"  - demucs (stem separation): {'OK' if check_mod('torch') and check_mod('demucs.separate') else 'UNAVAILABLE (DSP fallback)'}")
+print(f"  - drumsep-6stem (MDX23C): {'OK' if check_mod('mdxnet_infer') else 'UNAVAILABLE (dual-pass ADTOF fallback)'}")
 print(f"  - beat-this (beat/downbeat): {'OK' if check_mod('beat_this') else 'UNAVAILABLE (librosa fallback)'}")
 print(f"  - adtof-pytorch (drum ADT): {'OK' if check_mod('adtof_pytorch') else 'UNAVAILABLE (DSP fallback)'}")
 PY

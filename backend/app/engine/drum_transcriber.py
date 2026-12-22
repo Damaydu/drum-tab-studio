@@ -18,6 +18,8 @@ from .beat_tracker import (
     build_measures_from_beats,
     track_beats,
 )
+from .drum_stem_sep import DrumSubStems, is_drumsep_available, separate_drum_sub_stems
+from .groove_grammar import apply_drummer_groove_and_fill_grammar
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +28,14 @@ _ADTOF_MODEL: Any = None
 
 # ADTOF Frame_RNN 5 output channels: [Kick, Snare, Tom, Hi-Hat, Cymbal]
 ADTOF_LABELS_5 = [35, 38, 47, 42, 49]
-# Calibrated thresholds: higher Hi-Hat sensitivity so soft ballad 8th hi-hats don't drop out
-ADTOF_THRESHOLDS_5 = [0.20, 0.22, 0.28, 0.14, 0.24]
+# Per-channel peak picker config: shorter pre_avg (0.03s) on Hi-Hat prevents steady 8ths from canceling out.
+ADTOF_PEAK_CFG_5: dict[int, dict[str, float]] = {
+    35: {"threshold": 0.20, "pre_avg": 0.08, "post_avg": 0.01, "combine": 0.030},
+    38: {"threshold": 0.21, "pre_avg": 0.08, "post_avg": 0.01, "combine": 0.025},
+    47: {"threshold": 0.25, "pre_avg": 0.08, "post_avg": 0.01, "combine": 0.030},
+    42: {"threshold": 0.11, "pre_avg": 0.03, "post_avg": 0.01, "combine": 0.030},
+    49: {"threshold": 0.22, "pre_avg": 0.08, "post_avg": 0.01, "combine": 0.040},
+}
 
 
 def is_adtof_available() -> bool:
@@ -211,15 +219,21 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
         peak_amp = float(np.max(np.abs(y))) if len(y) else 0.0
         raw_hits: list[dict] = []
         adtof_pred: np.ndarray | None = None
+        sub_stems: DrumSubStems | None = None
         used_adtof = False
 
         if peak_amp > 1e-4:
             y_norm = y / peak_amp
+            if self.use_neural and is_drumsep_available():
+                sub_stems = separate_drum_sub_stems(drums_wav, on_progress=on_progress)
+
             if self.use_neural and is_adtof_available():
                 try:
                     if on_progress:
-                        on_progress(74, "使用 ADTOF-pytorch 神經網路辨識鼓點與乾淨音色細分…")
-                    raw_hits, adtof_pred = self._detect_neural_adtof_hits(drums_wav, y_norm, sr)
+                        on_progress(77, "使用雙軌 ADTOF 神經網路融合辨識鼓點與 6 軌音色驗證…")
+                    raw_hits, adtof_pred = self._detect_neural_adtof_hits(
+                        drums_wav, original_wav, y_norm, sr, sub_stems=sub_stems
+                    )
                     used_adtof = True
                 except Exception as exc:
                     logger.warning("ADTOF-pytorch inference failed, falling back to spectral DSP: %s", exc)
@@ -237,15 +251,22 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
                 grid = self._maybe_fold_double_time_ballad(grid, raw_hits)
 
         if on_progress:
-            on_progress(86, "對齊節拍格線、還原被小鼓遮蔽的 Hi-Hat 與辨識重音／鬼音…")
+            on_progress(86, "套用爵士鼓節奏慣性、過門文法與雙手物理規則…")
 
         measures_out = self._quantize_hits_to_measures(raw_hits, grid.measures, grid.beats_per_bar)
 
-        # Recover steady 8th-note Hi-Hats masked by simultaneous Snare hits on beats 2 & 4
-        if adtof_pred is not None:
-            self._recover_snare_masked_hihats(measures_out, adtof_pred, fps=100)
+        # Stage 4: Balanced Drummer Mode groove ostinato, fill zone, tom contour & crash reinforcement
+        if used_adtof or sub_stems is not None:
+            measures_out = apply_drummer_groove_and_fill_grammar(
+                measures_out, adtof_pred=adtof_pred, sub_stems=sub_stems, fps=100
+            )
 
-        engine_label = f"adtof+{grid.engine_name}" if used_adtof else f"spectral-dsp+{grid.engine_name}"
+        if used_adtof and sub_stems is not None:
+            engine_label = f"adtof+drumsep+{grid.engine_name}"
+        elif used_adtof:
+            engine_label = f"adtof+{grid.engine_name}"
+        else:
+            engine_label = f"spectral-dsp+{grid.engine_name}"
 
         return {
             "version": 2,
@@ -369,153 +390,171 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
         return grid
 
     @staticmethod
-    def _recover_snare_masked_hihats(
-        measures: list[dict],
-        adtof_pred: np.ndarray,
-        fps: int = 100,
-    ) -> None:
-        """Restore closed Hi-Hat hits masked by loud simultaneous Snare hits during steady 8th-note grooves."""
-        hh_act = adtof_pred[:, 3]
-        n_frames = len(hh_act)
-        if n_frames < 10:
-            return
-
-        for m in measures:
-            notes = m.get("notes") or []
-            if len(notes) < 4:
-                continue
-            bpb = int(m.get("beats_per_bar") or 4)
-            # Count how many 8th-note slots (beat b, sub 0 or 2) already have hi-hat
-            hh_slots = {
-                (n["quantized_position"]["beat"], n["quantized_position"]["subdivision"])
-                for n in notes
-                if n["drum_class"] in ("hihat", "hihat_open")
-                and n["quantized_position"]["subdivision_type"] == "straight"
-                and n["quantized_position"]["subdivision"] in (0, 2)
-            }
-            # Only apply when this measure clearly plays a steady 8th-note Hi-Hat groove
-            if len(hh_slots) < max(4, bpb):
-                continue
-
-            span = max(float(m["end_ms"]) - float(m["start_ms"]), 100.0)
-            added = False
-            for beat in range(1, bpb + 1):
-                for sub in (0, 2):
-                    if (beat, sub) in hh_slots:
-                        continue
-                    # Don't add hi-hat on a slot that already has cymbal, ride, or tom
-                    has_upper = any(
-                        n["quantized_position"]["beat"] == beat
-                        and n["quantized_position"]["subdivision"] == sub
-                        and n["quantized_position"]["subdivision_type"] == "straight"
-                        and n["drum_class"] in ("cymbal", "ride", "ride_bell", "tom", "tom2", "floor_tom")
-                        for n in notes
-                    )
-                    if has_upper:
-                        continue
-                    # Check if snare hits here (masking) OR both neighboring 8th-note hi-hats exist
-                    has_snare = any(
-                        n["quantized_position"]["beat"] == beat
-                        and n["quantized_position"]["subdivision"] == sub
-                        and n["drum_class"] in ("snare", "snare_rim")
-                        for n in notes
-                    )
-                    t_ms = float(m["start_ms"]) + ((beat - 1 + sub / 4.0) / max(bpb, 1)) * span
-                    fr = int(round((t_ms / 1000.0) * fps))
-                    lo = max(0, fr - 4)
-                    hi = min(n_frames, fr + 5)
-                    local_act = float(np.max(hh_act[lo:hi])) if hi > lo else 0.0
-
-                    # Restore if snare masked a real sub-threshold hi-hat activation (>= 0.05)
-                    # OR if a steady 8th groove has a single missed hi-hat with activation >= 0.075
-                    if (has_snare and local_act >= 0.045) or (len(hh_slots) >= bpb * 2 - 2 and local_act >= 0.075):
-                        notes.append(
-                            {
-                                "drum_class": "hihat",
-                                "original_time_ms": round(t_ms, 1),
-                                "velocity": 0.62,
-                                "flam": False,
-                                "ghost": False,
-                                "accent": False,
-                                "roll": 0,
-                                "drag": False,
-                                "quantized_position": {
-                                    "beat": beat,
-                                    "subdivision": sub,
-                                    "subdivision_type": "straight",
-                                },
-                            }
-                        )
-                        added = True
-            if added:
-                notes.sort(
-                    key=lambda n: (
-                        n["quantized_position"]["beat"],
-                        n["quantized_position"]["subdivision"]
-                        / (3 if n["quantized_position"]["subdivision_type"] == "triplet" else 4),
-                        n["drum_class"],
-                    )
-                )
+    def _augment_peaks_with_stem(
+        peaks: list[tuple[float, float]],
+        stem_onsets: list[tuple[float, float]],
+        dedupe_s: float = 0.040,
+    ) -> list[tuple[float, float]]:
+        """Merge isolated sub-stem transient onsets into ADTOF peaks without duplicating hits."""
+        merged = list(peaks)
+        for t_s, st in stem_onsets:
+            if not any(abs(pt - t_s) <= dedupe_s for pt, _ in merged):
+                merged.append((t_s, max(0.18, float(st) * 0.55)))
+        merged.sort(key=lambda x: x[0])
+        return merged
 
     # ------------------------------------------------------------------
-    # Neural ADTOF-pytorch 5-class detection + Precision Acoustic Refinement
+    # Dual-Pass Neural ADTOF-pytorch + 6-Stem DrumSep Fusion
     # ------------------------------------------------------------------
     def _detect_neural_adtof_hits(
-        self, drums_wav: Path, y_norm: np.ndarray, sr: int
+        self,
+        drums_wav: Path,
+        original_wav: Path,
+        y_norm: np.ndarray,
+        sr: int,
+        sub_stems: DrumSubStems | None = None,
     ) -> tuple[list[dict], np.ndarray]:
         import torch
         from adtof_pytorch import load_audio_for_model
 
         model, device = _get_adtof_model()
-        x = load_audio_for_model(str(drums_wav)).to(device)
+        x_drums = load_audio_for_model(str(drums_wav)).to(device)
         with torch.no_grad():
-            pred = model(x).cpu().numpy()[0]  # [T, 5] at 100 fps
+            pred_drums = model(x_drums).cpu().numpy()[0]  # [T1, 5] at 100 fps
+
+        pred = pred_drums
+        if original_wav is not None and Path(original_wav).exists() and Path(original_wav) != Path(drums_wav):
+            try:
+                x_mix = load_audio_for_model(str(original_wav)).to(device)
+                with torch.no_grad():
+                    pred_mix = model(x_mix).cpu().numpy()[0]  # [T2, 5] at 100 fps
+                t_len = min(pred_drums.shape[0], pred_mix.shape[0])
+                if t_len > 0:
+                    pd = pred_drums[:t_len]
+                    pm = pred_mix[:t_len]
+                    fused = np.empty_like(pd)
+                    # Kick (0) & Tom (2): trust isolated drums stem heavily so bass never false-triggers kicks
+                    for ch in (0, 2):
+                        fused[:, ch] = np.maximum(0.85 * pd[:, ch] + 0.15 * pm[:, ch], 0.90 * pd[:, ch])
+                    # Snare (1), Hi-Hat (3), Cymbal (4): mix recovers soft ballad hats/crashes attenuated by Demucs
+                    for ch in (1, 3, 4):
+                        fused[:, ch] = np.maximum(0.68 * pd[:, ch] + 0.32 * pm[:, ch], 0.85 * pd[:, ch])
+                    pred = fused
+            except Exception as exc:
+                logger.warning("ADTOF mix-pass failed; using drums-only activations: %s", exc)
 
         peaks_by_label: dict[int, list[tuple[float, float]]] = {}
-        for ch_idx, (lab, thr) in enumerate(zip(ADTOF_LABELS_5, ADTOF_THRESHOLDS_5)):
-            peaks_by_label[lab] = _peak_pick_1d(pred[:, ch_idx], threshold=thr, fps=100)
+        for ch_idx, lab in enumerate(ADTOF_LABELS_5):
+            cfg = ADTOF_PEAK_CFG_5[lab]
+            peaks_by_label[lab] = _peak_pick_1d(
+                pred[:, ch_idx],
+                threshold=cfg["threshold"],
+                fps=100,
+                pre_avg=cfg["pre_avg"],
+                post_avg=cfg["post_avg"],
+                combine=cfg["combine"],
+            )
+
+        # Direct 6-stem onset augmentation (captures snare-masked hats, rapid tom fills, missed crashes)
+        if sub_stems is not None:
+            hh_onsets = sub_stems.detect_stem_onsets("hh", delta=0.12, wait_ms=65.0, min_rms=0.014)
+            peaks_by_label[42] = self._augment_peaks_with_stem(peaks_by_label[42], hh_onsets, dedupe_s=0.040)
+
+            raw_tom_onsets = sub_stems.detect_stem_onsets("toms", delta=0.16, wait_ms=65.0, min_rms=0.028)
+            tom_onsets = [
+                (t_s, st)
+                for t_s, st in raw_tom_onsets
+                if sub_stems.attack_rms("toms", t_s) >= max(
+                    sub_stems.attack_rms("kick", t_s), sub_stems.attack_rms("snare", t_s)
+                ) * 0.85
+            ]
+            peaks_by_label[47] = self._augment_peaks_with_stem(peaks_by_label[47], tom_onsets, dedupe_s=0.040)
+
+            raw_crash_onsets = sub_stems.detect_stem_onsets("crash", delta=0.20, wait_ms=180.0, min_rms=0.038)
+            crash_onsets = [
+                (t_s, st)
+                for t_s, st in raw_crash_onsets
+                if sub_stems.attack_rms("crash", t_s) > sub_stems.attack_rms("ride", t_s) * 1.2
+                and sub_stems.attack_rms("crash", t_s) > sub_stems.attack_rms("hh", t_s) * 1.1
+            ]
+            peaks_by_label[49] = self._augment_peaks_with_stem(peaks_by_label[49], crash_onsets, dedupe_s=0.040)
 
         y_high = _highpass(y_norm, sr, 5000.0)
+        y_snare_src = sub_stems.stems["snare"] if sub_stems is not None else y_norm
+        y_tom_src = sub_stems.stems["toms"] if sub_stems is not None else y_norm
+        y_ride_src = sub_stems.stems["ride"] if sub_stems is not None else y_norm
+        y_snare_high = _highpass(y_snare_src, sr, 5000.0) if sub_stems is not None else y_high
+        y_tom_high = _highpass(y_tom_src, sr, 5000.0) if sub_stems is not None else y_high
+        y_ride_high = _highpass(y_ride_src, sr, 5000.0) if sub_stems is not None else y_high
 
-        kick_items: list[tuple[float, float, dict]] = []
-        snare_items: list[tuple[float, float, dict]] = []
+        kick_items: list[tuple[float, float, dict, float]] = []
+        snare_items: list[tuple[float, float, dict, float]] = []
         tom_items: list[tuple[float, float, dict]] = []
         hihat_items: list[tuple[float, float, dict]] = []
         cymbal_items: list[tuple[float, float, dict]] = []
 
         for t, score in peaks_by_label[35]:
             feat = self._extract_hit_features(y_norm, y_high, sr, t)
-            if feat["rms"] >= 0.012:
-                kick_items.append((t, score, feat))
+            if sub_stems is not None:
+                k_rms = sub_stems.attack_rms("kick", t)
+                if k_rms < 0.012:
+                    continue
+                kick_items.append((t, score, feat, k_rms))
+            elif feat["rms"] >= 0.012:
+                kick_items.append((t, score, feat, feat["rms"]))
 
         for t, score in peaks_by_label[38]:
-            feat = self._extract_hit_features(y_norm, y_high, sr, t)
-            if feat["rms"] >= 0.012:
-                snare_items.append((t, score, feat))
+            feat = self._extract_hit_features(y_snare_src, y_snare_high, sr, t)
+            if sub_stems is not None:
+                s_rms = sub_stems.attack_rms("snare", t)
+                t_rms = sub_stems.attack_rms("toms", t)
+                if s_rms < 0.010 and t_rms > s_rms * 2.0:
+                    continue
+                if s_rms < 0.010 and feat["rms"] < 0.010:
+                    continue
+                snare_items.append((t, score, feat, s_rms))
+            elif feat["rms"] >= 0.012:
+                snare_items.append((t, score, feat, feat["rms"]))
 
         for t, score in peaks_by_label[47]:
-            feat = self._extract_hit_features(y_norm, y_high, sr, t)
-            if feat["rms"] >= 0.015:
+            feat = self._extract_hit_features(y_tom_src, y_tom_high, sr, t)
+            if sub_stems is not None:
+                t_rms = sub_stems.attack_rms("toms", t)
+                k_rms = sub_stems.attack_rms("kick", t)
+                s_rms = sub_stems.attack_rms("snare", t)
+                if t_rms < 0.012 and (k_rms > t_rms * 2.2 or s_rms > t_rms * 2.2):
+                    continue
+                if t_rms >= 0.012 or feat["rms"] >= 0.018:
+                    tom_items.append((t, score, feat))
+            elif feat["rms"] >= 0.015:
                 tom_items.append((t, score, feat))
 
         for t, score in peaks_by_label[42]:
             feat = self._extract_hit_features(y_norm, y_high, sr, t)
-            # Trust ADTOF neural hi-hat detection even on soft ballads
-            if feat["high_rms"] >= 0.002 or feat["rms"] >= 0.006:
+            if sub_stems is not None:
+                hh_atk = sub_stems.attack_rms("hh", t)
+                if hh_atk >= 0.005 or feat["high_rms"] >= 0.002 or feat["rms"] >= 0.006:
+                    hihat_items.append((t, score, feat))
+            elif feat["high_rms"] >= 0.002 or feat["rms"] >= 0.006:
                 hihat_items.append((t, score, feat))
 
         for t, score in peaks_by_label[49]:
             feat = self._extract_hit_features(y_norm, y_high, sr, t)
-            if feat["high_rms"] >= 0.006 or feat["rms"] >= 0.014:
+            if sub_stems is not None:
+                c_rms = sub_stems.attack_rms("crash", t)
+                r_rms = sub_stems.attack_rms("ride", t)
+                if max(c_rms, r_rms) >= 0.008 or feat["high_rms"] >= 0.006 or feat["rms"] >= 0.014:
+                    cymbal_items.append((t, score, feat))
+            elif feat["high_rms"] >= 0.006 or feat["rms"] >= 0.014:
                 cymbal_items.append((t, score, feat))
 
         hits: list[dict] = []
 
         # 1. Kicks
-        kick_p90 = float(np.percentile([f["rms"] for _, _, f in kick_items], 90)) if kick_items else 0.35
-        kick_p90 = max(kick_p90, 0.05)
-        for t, score, feat in kick_items:
-            rel = float(np.clip(feat["rms"] / kick_p90, 0.2, 1.15))
+        kick_p90 = float(np.percentile([r for _, _, _, r in kick_items], 90)) if kick_items else 0.35
+        kick_p90 = max(kick_p90, 0.04)
+        for t, score, _feat, k_rms in kick_items:
+            rel = float(np.clip(k_rms / kick_p90, 0.2, 1.15))
             vel = float(np.clip(0.38 + 0.52 * rel + 0.1 * score, 0.25, 1.0))
             hits.append(
                 {
@@ -524,19 +563,18 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
                     "velocity": round(vel, 3),
                     "flam": False,
                     "ghost": False,
-                    "accent": False,  # Keep kick notation clean (accents reserved for true accents/editor)
+                    "accent": False,
                     "roll": 0,
                     "drag": False,
                 }
             )
 
         # 2. Snares -> snare / strict snare_rim + dynamic ghost & accent
-        snare_med = float(np.median([f["rms"] for _, _, f in snare_items])) if snare_items else 0.28
-        snare_med = max(snare_med, 0.04)
-        for t, score, feat in snare_items:
-            rel = feat["rms"] / snare_med
+        snare_med = float(np.median([r for _, _, _, r in snare_items])) if snare_items else 0.28
+        snare_med = max(snare_med, 0.03)
+        for t, score, feat, s_rms in snare_items:
+            rel = s_rms / snare_med
             wire_to_body = feat["snare_wire_energy"] / (feat["mid_energy"] + 1e-9)
-            # Very strict side-stick gate so ballad snares never misfire as rimshots
             is_rim = (
                 feat["centroid"] > 4200.0
                 and feat["crest"] > 6.8
@@ -545,8 +583,8 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
                 and rel < 0.72
             )
             cls = "snare_rim" if is_rim else "snare"
-            ghost = (cls == "snare") and (rel < 0.34)
-            accent = (not ghost) and (rel > 1.42 and score > 0.62)
+            ghost = (cls == "snare") and (rel < 0.30)
+            accent = (not ghost) and (rel > 1.40 and score > 0.60)
             vel = float(np.clip(0.22 if ghost else (0.94 if accent else 0.48 + 0.36 * min(rel, 1.3)), 0.16, 1.0))
             hits.append(
                 {
@@ -561,7 +599,7 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
                 }
             )
 
-        # 3. Toms -> song-adaptive pitch clustering into tom / tom2 / floor_tom
+        # 3. Toms -> song-adaptive pitch clustering measured from isolated toms stem when available
         tom_classes = self._classify_tom_pitches([f["low_mid_peak_hz"] for _, _, f in tom_items])
         tom_med = float(np.median([f["rms"] for _, _, f in tom_items])) if tom_items else 0.25
         tom_med = max(tom_med, 0.04)
@@ -581,34 +619,56 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
                 }
             )
 
-        # 4. Cymbals -> Crash (cymbal) / Ride / Ultra-strict Ride Bell (eliminates false ♦!)
+        # 4. Cymbals -> Crash (cymbal) / Ride / Ultra-strict Ride Bell
         cym_times = [t for t, _, _ in cymbal_items]
         cym_med_hr = float(np.median([f["high_rms"] for _, _, f in cymbal_items])) if cymbal_items else 0.08
         for idx, (t, score, feat) in enumerate(cymbal_items):
-            h_decay = feat["high_decay_ratio"]
-            bell_ratio = feat["bell_energy"] / (feat["high_energy"] + 1e-9)
-            prev_gap = t - cym_times[idx - 1] if idx > 0 else 9.9
-            next_gap = cym_times[idx + 1] - t if idx + 1 < len(cym_times) else 9.9
-            in_ride_groove = (0.14 <= prev_gap <= 0.95) and (0.14 <= next_gap <= 0.95)
-
-            if (
-                bell_ratio > 1.50
-                and feat["bell_peak_prominence"] > 18.0
-                and feat["flatness"] < 0.085
-                and 2500.0 < feat["centroid"] < 4600.0
-            ):
-                cls = "ride_bell"
-            elif (
-                h_decay > 0.45
-                and feat["high_rms"] >= cym_med_hr * 1.12
-                and feat["mid_high_energy"] > feat["high_energy"] * 0.24
-                and not (in_ride_groove and feat["high_rms"] < cym_med_hr * 1.45)
-            ):
-                cls = "cymbal"
-            elif not in_ride_groove and h_decay > 0.34:
-                cls = "cymbal"
+            if sub_stems is not None:
+                e_crash = sub_stems.attack_rms("crash", t)
+                e_ride = sub_stems.attack_rms("ride", t)
             else:
-                cls = "ride"
+                e_crash = 0.0
+                e_ride = 0.0
+
+            if sub_stems is not None and e_crash > e_ride * 1.15:
+                cls = "cymbal"
+            elif sub_stems is not None and e_ride > e_crash * 1.15:
+                r_feat = self._extract_hit_features(y_ride_src, y_ride_high, sr, t)
+                r_bell_ratio = r_feat["bell_energy"] / (r_feat["high_energy"] + 1e-9)
+                if (
+                    r_bell_ratio > 1.50
+                    and r_feat["bell_peak_prominence"] > 18.0
+                    and r_feat["flatness"] < 0.085
+                    and 2500.0 < r_feat["centroid"] < 4600.0
+                ):
+                    cls = "ride_bell"
+                else:
+                    cls = "ride"
+            else:
+                h_decay = feat["high_decay_ratio"]
+                bell_ratio = feat["bell_energy"] / (feat["high_energy"] + 1e-9)
+                prev_gap = t - cym_times[idx - 1] if idx > 0 else 9.9
+                next_gap = cym_times[idx + 1] - t if idx + 1 < len(cym_times) else 9.9
+                in_ride_groove = (0.14 <= prev_gap <= 0.95) and (0.14 <= next_gap <= 0.95)
+
+                if (
+                    bell_ratio > 1.50
+                    and feat["bell_peak_prominence"] > 18.0
+                    and feat["flatness"] < 0.085
+                    and 2500.0 < feat["centroid"] < 4600.0
+                ):
+                    cls = "ride_bell"
+                elif (
+                    h_decay > 0.45
+                    and feat["high_rms"] >= cym_med_hr * 1.12
+                    and feat["mid_high_energy"] > feat["high_energy"] * 0.24
+                    and not (in_ride_groove and feat["high_rms"] < cym_med_hr * 1.45)
+                ):
+                    cls = "cymbal"
+                elif not in_ride_groove and h_decay > 0.34:
+                    cls = "cymbal"
+                else:
+                    cls = "ride"
 
             vel = float(np.clip(0.52 + 0.38 * score, 0.32, 1.0))
             hits.append(
@@ -624,13 +684,16 @@ class ElevenClassDrumTranscriber(BaseDrumTranscriber):
                 }
             )
 
-        # 5. Hi-Hats -> clean hihat / hihat_open (no false hihat_pedal under kicks!)
+        # 5. Hi-Hats -> isolated hh stem sustain ratio prevents Crash wash from causing false open hats
         for t, score, feat in hihat_items:
-            h_decay = feat["high_decay_ratio"]
-            if h_decay > 0.44 and feat["high_rms"] > 0.030:
-                cls = "hihat_open"
+            if sub_stems is not None:
+                hh_atk = sub_stems.attack_rms("hh", t)
+                hh_tail = sub_stems.tail_rms("hh", t)
+                is_open = hh_atk > 0.022 and (hh_tail / (hh_atk + 1e-9)) > 0.46
             else:
-                cls = "hihat"
+                is_open = feat["high_decay_ratio"] > 0.44 and feat["high_rms"] > 0.030
+
+            cls = "hihat_open" if is_open else "hihat"
             vel = float(np.clip(0.45 + 0.42 * score, 0.28, 0.95))
             hits.append(
                 {

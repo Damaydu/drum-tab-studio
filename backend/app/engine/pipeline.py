@@ -16,6 +16,7 @@ from .audio_io import (
 )
 from .base import CURRENT_TRANSCRIBER_VERSION, SUBDIVISION_DENOM, BaseStemSeparator, ProgressCallback
 from .beat_tracker import is_beat_this_available
+from .drum_stem_sep import is_drumsep_available
 from .drum_transcriber import ElevenClassDrumTranscriber, is_adtof_available
 from .notation import generate_midi_bytes, generate_musicxml
 from .separator_demucs import DemucsStemSeparator
@@ -32,19 +33,21 @@ def get_separators() -> dict[str, BaseStemSeparator]:
 def get_engine_status() -> dict:
     seps = get_separators()
     demucs_ok = seps["demucs"].is_available()
+    drumsep_ok = is_drumsep_available()
     adtof_ok = is_adtof_available()
     bt_ok = is_beat_this_available()
     return {
         "ffmpeg": check_ffmpeg(),
         "yt_dlp": check_ytdlp(),
+        "drumsep": drumsep_ok,
         "adtof": adtof_ok,
         "beat_this": bt_ok,
         "transcriber_version": CURRENT_TRANSCRIBER_VERSION,
         "engines": [
             {
                 "id": "demucs",
-                "name": "神經網路精準轉譜 (Demucs + ADTOF + Beat This!)",
-                "description": "Meta Demucs 去鼓分軌＋Beat This! 節拍追蹤＋ADTOF-pytorch 15 鼓件辨識（最推薦）",
+                "name": "神經網路精準轉譜 v3 (Demucs + 6軌分鼓 + 節奏過門引擎)",
+                "description": "Meta Demucs 去鼓＋6 軌 DrumSep 分鼓＋雙軌 ADTOF＋Beat This!＋爵士鼓節奏過門文法（最推薦）",
                 "available": demucs_ok,
             },
             {

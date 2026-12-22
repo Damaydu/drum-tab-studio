@@ -830,7 +830,7 @@ export function PlayerView({ song, theme, onToggleTheme, onBack, onSongUpdated }
       title: '更新為新版神經網路辨識',
       message: hasEdits
         ? `此歌曲已有 ${songMeta.edited_measures?.length} 個手動編輯過的小節。更新為新版辨識時，要保留這些小節的修改還是清除全部修改？`
-        : '將使用最新版神經網路（含自動中段 2/4 轉拍偵測、慢歌拍速校正與乾淨 8 分 Hi-Hat）重新辨識此歌曲的鼓譜。',
+        : '將使用 v3 新版神經網路（6 軌 DrumSep 分鼓、雙軌 ADTOF、連貫八分 Hi-Hat 與爵士鼓過門引擎）重新辨識此歌曲的鼓譜。',
       hasEdits,
     });
   };

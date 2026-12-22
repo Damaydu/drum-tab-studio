@@ -222,6 +222,7 @@ export function LibraryView({
     });
 
   const demucsReady = engineStatus?.engines.find((e) => e.id === 'demucs')?.available ?? false;
+  const drumsepReady = Boolean(engineStatus?.drumsep);
   const adtofReady = Boolean(engineStatus?.adtof);
   const btReady = Boolean(engineStatus?.beat_this);
   const cookiesConfigured = Boolean(engineStatus?.cookies_configured);
@@ -240,6 +241,9 @@ export function LibraryView({
           <div className="engine-badges" title="本機 AI 轉譜管線就緒狀態">
             <span className={`status-dot ${demucsReady ? 'ok' : 'off'}`} />
             <span>Demucs</span>
+            <span className="sep">·</span>
+            <span className={`status-dot ${drumsepReady ? 'ok' : 'off'}`} />
+            <span>DrumSep</span>
             <span className="sep">·</span>
             <span className={`status-dot ${adtofReady ? 'ok' : 'off'}`} />
             <span>ADTOF</span>
@@ -655,7 +659,7 @@ export function LibraryView({
             <p className="modal-desc">
               {(retransTarget.song.edited_measures?.length ?? 0) > 0
                 ? `「${retransTarget.song.title}」共有 ${retransTarget.song.edited_measures?.length} 個手動編輯小節。重新轉譜時要保留這些手動修改（自動合併並回報衝突），還是清除原本修改？`
-                : `使用新版辨識（含自動中段 2/4 轉拍偵測與乾淨 8 分 Hi-Hat）重新轉譜「${retransTarget.song.title}」。`}
+                : `使用新版 v3 辨識（6 軌 DrumSep 分鼓、雙軌 ADTOF、連貫八分 Hi-Hat 與爵士鼓過門引擎）重新轉譜「${retransTarget.song.title}」。`}
             </p>
             <label className="field-row">
               <span>拍速偵測模式</span>

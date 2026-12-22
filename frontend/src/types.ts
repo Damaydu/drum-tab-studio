@@ -142,6 +142,7 @@ export interface EngineInfo {
 export interface EngineStatus {
   ffmpeg: boolean;
   yt_dlp: boolean;
+  drumsep?: boolean;
   adtof?: boolean;
   beat_this?: boolean;
   transcriber_version?: string;
